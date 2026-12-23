@@ -1,5 +1,7 @@
 //! Pure Lin Vector DBC text parser and Flat-Arena frame/signal codec (`BO_`, `SG_`).
 
+@file:When(BuildTarget.HAS_GC)
+
 import core.math
 
 const DBC_EXT_ID_FLAG: U64 = 0x80000000u64

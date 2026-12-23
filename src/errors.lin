@@ -29,6 +29,7 @@ def CanErrorKind {
 	}
 }
 
+@When(BuildTarget.HAS_GC)
 def CanError {
 	/// Formats this error as a concise human-readable message.
 	pub fun ToString(self) -> String {

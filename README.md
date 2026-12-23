@@ -66,7 +66,7 @@ Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2`, `aarch64-mac
 - The initial DBC parser does not implement multiplexed signal semantics (`M`/`m0` indicators) or full `VAL_` value-description enum lookup tables. Multiplexer tokens inside `SG_` lines are rejected with `DbcSyntax`.
 - No Linux SocketCAN kernel driver bindings are included; pair with your own transport or future hardware driver layer.
 - `EncodeSignal` expects the caller-supplied `CanFrame` to match the target message's ID and extended flag (use `DbcFile.NewFrameForMessage` for convenience).
-- On `lin 0.20.2`, `lin check --bare` is not yet enabled in CI due to upstream compiler issue `#ISSUE-048`; frame and signal cores are validated via `@file:NoGC` and 0-alloc benchmarks.
+- On targets without GC (`lin check --bare`), `src/dbc.lin` and `CanError.ToString` are gated with `BuildTarget.HAS_GC`, while `src/frame.lin` and `src/signal.lin` remain fully available under `@file:NoGC`.
 
 ## Verification
 

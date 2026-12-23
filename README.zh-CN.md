@@ -66,7 +66,7 @@ match dbc.DecodeFrame(frame) {
 - 首版 DBC 解析器不含多路复用信号语义（`M`/`m0`）及 `VAL_` 枚举描述表；`SG_` 行中的多路复用标记会以 `DbcSyntax` 拒绝。
 - 不含 Linux SocketCAN 内核驱动绑定。
 - `EncodeSignal` 假设调用方传入的 `CanFrame` 已匹配目标报文的 ID 与扩展帧标志（推荐使用 `DbcFile.NewFrameForMessage` 构造）。
-- 在 `lin 0.20.2` 下，由于上游 `#ISSUE-048`，CI 暂未启用 `lin check --bare`；当前通过 `@file:NoGC` 与 0-alloc 基准验证无 GC 分配特性。
+- 在无 GC 目标（`lin check --bare`）下，`src/dbc.lin` 与 `CanError.ToString` 通过 `BuildTarget.HAS_GC` 门控，`src/frame.lin` 与 `src/signal.lin` 保持 `@file:NoGC` 完整可用。
 
 ## 本地验证
 
