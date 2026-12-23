@@ -1,0 +1,555 @@
+//! Pure Lin Vector DBC text parser and Flat-Arena frame/signal codec (`BO_`, `SG_`).
+
+import core.math
+
+const DBC_EXT_ID_FLAG: U64 = 0x80000000u64
+
+/// Definition of a single signal inside a DBC `BO_` message.
+pub struct DbcSignal {
+	pub name: String
+	pub startBit: U16
+	pub length: U8
+	pub byteOrder: ByteOrder
+	pub isSigned: Bool
+	pub factor: F64
+	pub offset: F64
+	pub minVal: F64
+	pub maxVal: F64
+	pub unit: String
+	pub receiver: String
+}
+
+/// Definition of a DBC `BO_` message referencing a contiguous slice of `DbcFile.signals`.
+pub struct DbcMessage {
+	pub id: U32
+	pub extended: Bool
+	pub name: String
+	pub len: U8
+	pub transmitter: String
+	pub signalStart: I64
+	pub signalCount: I64
+}
+
+/// Decoded signal value produced by `DbcFile.DecodeFrame`.
+pub struct DecodedSignal {
+	pub name: String
+	pub raw: U64
+	pub value: F64
+	pub unit: String
+}
+
+/// Flat-arena parsed DBC database with O(1) frame ID lookup.
+pub struct DbcFile {
+	pub messages: List[DbcMessage]
+	pub signals: List[DbcSignal]
+	msgIndex: Map[U64, I64]
+	nameIndex: Map[String, I64]
+}
+
+@Inline
+fun MessageKey(id: U32, extended: Bool) -> U64 {
+	if extended {
+		id as U64 | DBC_EXT_ID_FLAG
+	} else {
+		id as U64
+	}
+}
+
+@Inline
+fun IsSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t'
+}
+
+fun SkipSpaces(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	for i < end && IsSpace(bs[i]) {
+		i += 1
+	}
+	i
+}
+
+fun TrimEndSpaces(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	var e = end
+	for e > start && IsSpace(bs[e - 1]) {
+		e -= 1
+	}
+	e
+}
+
+fun FindByte(bs: Slice[U8], start: I64, end: I64, target: U8) -> I64 {
+	var i = start
+	for i < end {
+		if bs[i] == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun ReadTokenEnd(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	for i < end && !IsSpace(bs[i]) {
+		i += 1
+	}
+	i
+}
+
+fun SliceEqAscii(bs: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
+	let n = end - start
+	if n != lit.Len() { return false }
+	var i: I64 = 0
+	for i < n {
+		if bs[start + i] != lit[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun ParseU64Slice(bs: Slice[U8], start: I64, end: I64) -> ?U64 {
+	if start >= end { return .None }
+	var acc: U64 = 0u64
+	let maxDiv10 = 0xFFFFFFFFFFFFFFFFu64 / 10u64
+	let maxRem = 0xFFFFFFFFFFFFFFFFu64 % 10u64
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as U64
+		if acc > maxDiv10 || acc == maxDiv10 && d > maxRem { return .None }
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun ParseF64Slice(bs: Slice[U8], start: I64, end: I64) -> ?F64 {
+	let s = SkipSpaces(bs, start, end)
+	let e = TrimEndSpaces(bs, s, end)
+	if s >= e { return .None }
+	math.ParseF64(bs[s..e])
+}
+
+fun ParseBoLine(bs: Slice[U8], start: I64, end: I64, lineNo: I64, signalStart: I64) -> DbcMessage ! CanError {
+	var pos = SkipSpaces(bs, start + 3, end)
+	// Raw CAN ID (bit 31 signals extended 29-bit frame in DBC).
+	let idEnd = ReadTokenEnd(bs, pos, end)
+	if idEnd <= pos {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing message ID in BO_ line"))
+	}
+	let rawId = match ParseU64Slice(bs, pos, idEnd) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid numeric message ID in BO_ line"))
+	}
+	var extended = false
+	var idU32: U32 = 0u32
+	if rawId >= DBC_EXT_ID_FLAG {
+		if rawId > DBC_EXT_ID_FLAG | CAN_EXT_ID_MAX as U64 {
+			return .Err(MakeLineError(.InvalidId, lineNo, "extended CAN ID exceeds 29-bit limit"))
+		}
+		extended = true
+		idU32 = (rawId & 0x1FFFFFFFu64) as U32
+	} else {
+		if rawId > CAN_STD_ID_MAX as U64 {
+			return .Err(MakeLineError(.InvalidId, lineNo, "standard CAN ID exceeds 11-bit limit"))
+		}
+		idU32 = rawId as U32
+	}
+
+	// Message name followed by ':'.
+	pos = SkipSpaces(bs, idEnd, end)
+	let colonIdx = FindByte(bs, pos, end, b':')
+	if colonIdx < 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing ':' after message name in BO_ line"))
+	}
+	let nameEnd = TrimEndSpaces(bs, pos, colonIdx)
+	if nameEnd <= pos {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "empty message name in BO_ line"))
+	}
+	let msgName = String.FromBytes(bs[pos..nameEnd])
+
+	// Message byte length (DLC payload length: 0..8, 12, 16, 20, 24, 32, 48, 64).
+	pos = SkipSpaces(bs, colonIdx + 1, end)
+	let lenEnd = ReadTokenEnd(bs, pos, end)
+	if lenEnd <= pos {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing message length in BO_ line"))
+	}
+	let msgLenU64 = match ParseU64Slice(bs, pos, lenEnd) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid message length in BO_ line"))
+	}
+	if msgLenU64 > 64u64 || !IsValidFrameLen(msgLenU64 as U8, true) {
+		return .Err(MakeLineError(.InvalidDlc, lineNo, "invalid CAN/CAN-FD message length in BO_ line"))
+	}
+
+	// Transmitter (optional default empty string).
+	pos = SkipSpaces(bs, lenEnd, end)
+	let txEnd = ReadTokenEnd(bs, pos, end)
+	let tx = if txEnd > pos { String.FromBytes(bs[pos..txEnd]) } else { "" }
+
+	.Ok(DbcMessage{
+		id: idU32
+		extended: extended
+		name: msgName
+		len: msgLenU64 as U8
+		transmitter: tx
+		signalStart: signalStart
+		signalCount: 0
+	})
+}
+
+fun ParseSgLine(bs: Slice[U8], start: I64, end: I64, lineNo: I64, msgLen: U8) -> DbcSignal ! CanError {
+	var pos = SkipSpaces(bs, start + 3, end)
+	let colonIdx = FindByte(bs, pos, end, b':')
+	if colonIdx < 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing ':' in SG_ line"))
+	}
+	let nameEnd = TrimEndSpaces(bs, pos, colonIdx)
+	if nameEnd <= pos {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "empty signal name in SG_ line"))
+	}
+	// Reject unsupported multiplexer indicators or embedded whitespace in signal name.
+	if FindByte(bs, pos, nameEnd, b' ') >= 0 || FindByte(bs, pos, nameEnd, b'\t') >= 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid signal name or unsupported multiplexer in SG_ line"))
+	}
+	let sigName = String.FromBytes(bs[pos..nameEnd])
+
+	// Bit spec: <startBit>|<length>@<byteOrder><valueType>
+	pos = SkipSpaces(bs, colonIdx + 1, end)
+	let bitSpecEnd = ReadTokenEnd(bs, pos, end)
+	if bitSpecEnd <= pos {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing bit specification in SG_ line"))
+	}
+	let pipeIdx = FindByte(bs, pos, bitSpecEnd, b'|')
+	let atIdx = FindByte(bs, pos, bitSpecEnd, b'@')
+	if pipeIdx <= pos || atIdx <= pipeIdx + 1 || atIdx + 3 != bitSpecEnd {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "malformed bit specification (expected start|len@order±)"))
+	}
+	let startBitU64 = match ParseU64Slice(bs, pos, pipeIdx) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid start bit in SG_ line"))
+	}
+	let bitLenU64 = match ParseU64Slice(bs, pipeIdx + 1, atIdx) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid bit length in SG_ line"))
+	}
+	let orderByte = bs[atIdx + 1]
+	let signByte = bs[atIdx + 2]
+	let byteOrder = if orderByte == b'1' {
+		ByteOrder.LittleEndian
+	} else if orderByte == b'0' {
+		ByteOrder.BigEndian
+	} else {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid byte order in SG_ line (expected 0 or 1)"))
+	}
+	let isSigned = if signByte == b'-' {
+		true
+	} else if signByte == b'+' {
+		false
+	} else {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid value sign in SG_ line (expected + or -)"))
+	}
+	if bitLenU64 == 0u64 || bitLenU64 > 64u64 {
+		return .Err(MakeLineError(.OutOfBounds, lineNo, "signal bit length must be in 1..64"))
+	}
+	if startBitU64 >= 512u64 {
+		return .Err(MakeLineError(.OutOfBounds, lineNo, "signal start bit exceeds 64-byte CAN-FD frame"))
+	}
+	let startBit = startBitU64 as U16
+	let bitLen = bitLenU64 as U8
+	if !SignalFitsFrame(startBit, bitLen, byteOrder, msgLen) {
+		return .Err(MakeLineError(.OutOfBounds, lineNo, "signal extends beyond BO_ message length"))
+	}
+
+	// Scaling: (<factor>,<offset>)
+	pos = SkipSpaces(bs, bitSpecEnd, end)
+	if pos >= end || bs[pos] != b'(' {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "expected '(' for factor/offset in SG_ line"))
+	}
+	let closeParen = FindByte(bs, pos + 1, end, b')')
+	if closeParen < 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing ')' in SG_ line"))
+	}
+	let commaIdx = FindByte(bs, pos + 1, closeParen, b',')
+	if commaIdx < 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing ',' between factor and offset in SG_ line"))
+	}
+	let factor = match ParseF64Slice(bs, pos + 1, commaIdx) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid factor in SG_ line"))
+	}
+	let offset = match ParseF64Slice(bs, commaIdx + 1, closeParen) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid offset in SG_ line"))
+	}
+	if factor == 0.0 || !math.IsFinite(factor) || !math.IsFinite(offset) {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "factor must be finite and non-zero, offset must be finite"))
+	}
+
+	// Range: [<min>|<max>]
+	pos = SkipSpaces(bs, closeParen + 1, end)
+	if pos >= end || bs[pos] != b'[' {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "expected '[' for min/max range in SG_ line"))
+	}
+	let closeBracket = FindByte(bs, pos + 1, end, b']')
+	if closeBracket < 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing ']' in SG_ line"))
+	}
+	let rangePipe = FindByte(bs, pos + 1, closeBracket, b'|')
+	if rangePipe < 0 {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "missing '|' between min and max in SG_ line"))
+	}
+	let minVal = match ParseF64Slice(bs, pos + 1, rangePipe) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid min value in SG_ line"))
+	}
+	let maxVal = match ParseF64Slice(bs, rangePipe + 1, closeBracket) {
+		.Some(v) => v
+		.None => return .Err(MakeLineError(.DbcSyntax, lineNo, "invalid max value in SG_ line"))
+	}
+	if !math.IsFinite(minVal) || !math.IsFinite(maxVal) {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "min and max must be finite"))
+	}
+
+	// Unit: "<unit>"
+	pos = SkipSpaces(bs, closeBracket + 1, end)
+	if pos >= end || bs[pos] != b'"' {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "expected '\"' starting unit in SG_ line"))
+	}
+	let unitStart = pos + 1
+	var unitEnd = unitStart
+	var foundEndQuote = false
+	for unitEnd < end {
+		if bs[unitEnd] == b'"' {
+			foundEndQuote = true
+			break
+		}
+		unitEnd += 1
+	}
+	if !foundEndQuote {
+		return .Err(MakeLineError(.DbcSyntax, lineNo, "unterminated unit string in SG_ line"))
+	}
+	let unit = String.FromBytes(bs[unitStart..unitEnd])
+
+	// Receivers: remainder of line trimmed.
+	pos = SkipSpaces(bs, unitEnd + 1, end)
+	let recvEnd = TrimEndSpaces(bs, pos, end)
+	let receiver = if recvEnd > pos { String.FromBytes(bs[pos..recvEnd]) } else { "" }
+
+	.Ok(DbcSignal{
+		name: sigName
+		startBit: startBit
+		length: bitLen
+		byteOrder: byteOrder
+		isSigned: isSigned
+		factor: factor
+		offset: offset
+		minVal: minVal
+		maxVal: maxVal
+		unit: unit
+		receiver: receiver
+	})
+}
+
+/// Parses a Vector DBC text specification using default `CanLimits`.
+pub fun ParseDbc(src: String) -> DbcFile ! CanError {
+	ParseDbcWithLimits(src, CanLimits.Default())
+}
+
+/// Parses a Vector DBC text specification enforcing pre-allocation `limits`.
+/// Handles both LF (`\n`) and CRLF (`\r\n`) line endings.
+pub fun ParseDbcWithLimits(src: String, limits: CanLimits) -> DbcFile ! CanError {
+	let bs = src.Bytes()
+	let totalLen = bs.Len()
+	if totalLen > limits.maxDbcBytes {
+		return .Err(MakeError(.LimitExceeded, "DBC input exceeds maxDbcBytes limit"))
+	}
+	var messages: List[DbcMessage] = List.New()
+	var signals: List[DbcSignal] = List.New()
+	var msgIndex: Map[U64, I64] = Map.New()
+	var nameIndex: Map[String, I64] = Map.New()
+	var currentMsgIdx: I64 = -1
+
+	var lineStart: I64 = 0
+	var lineNo: I64 = 1
+	for lineStart < totalLen {
+		var lineEnd = lineStart
+		for lineEnd < totalLen && bs[lineEnd] != b'\n' {
+			lineEnd += 1
+		}
+		var trimEnd = lineEnd
+		if trimEnd > lineStart && bs[trimEnd - 1] == b'\r' {
+			trimEnd -= 1
+		}
+		let s = SkipSpaces(bs, lineStart, trimEnd)
+		let e = TrimEndSpaces(bs, s, trimEnd)
+		if s < e {
+			if e - s >= 3 && SliceEqAscii(bs, s, s + 3, b"BO_") && (e - s == 3 || IsSpace(bs[s + 3])) {
+				if messages.Len() >= limits.maxMessages {
+					return .Err(MakeLineError(.LimitExceeded, lineNo, "DBC exceeds maxMessages limit"))
+				}
+				let msg = match ParseBoLine(bs, s, e, lineNo, signals.Len()) {
+					.Ok(m) => m
+					.Err(e) => return .Err(e)
+				}
+				let key = MessageKey(msg.id, msg.extended)
+				let idx = messages.Len()
+				msgIndex.Set(key, idx)
+				nameIndex.Set(msg.name, idx)
+				messages.Push(msg)
+				currentMsgIdx = idx
+			} else if e - s >= 3 && SliceEqAscii(bs, s, s + 3, b"SG_") && (e - s == 3 || IsSpace(bs[s + 3])) {
+				if currentMsgIdx < 0 {
+					return .Err(MakeLineError(.DbcSyntax, lineNo, "SG_ line appeared before any BO_ message"))
+				}
+				if signals.Len() >= limits.maxSignals {
+					return .Err(MakeLineError(.LimitExceeded, lineNo, "DBC exceeds maxSignals limit"))
+				}
+				let msgLen = messages[currentMsgIdx].len
+				let sig = match ParseSgLine(bs, s, e, lineNo, msgLen) {
+					.Ok(sg) => sg
+					.Err(e) => return .Err(e)
+				}
+				signals.Push(sig)
+				var m = messages[currentMsgIdx]
+				m.signalCount += 1
+				messages[currentMsgIdx] = m
+			}
+		}
+		lineStart = if lineEnd < totalLen { lineEnd + 1 } else { totalLen }
+		lineNo += 1
+	}
+
+	.Ok(DbcFile{
+		messages: messages
+		signals: signals
+		msgIndex: msgIndex
+		nameIndex: nameIndex
+	})
+}
+
+def DbcFile {
+	/// Returns the number of parsed `BO_` messages.
+	pub fun MessageCount(self) -> I64 {
+		self.messages.Len()
+	}
+
+	/// Returns the total number of parsed `SG_` signals across all messages.
+	pub fun SignalCount(self) -> I64 {
+		self.signals.Len()
+	}
+
+	/// Looks up a message definition by CAN ID and extended-ID flag.
+	pub fun FindMessage(self, id: U32, extended: Bool) -> ?DbcMessage {
+		match self.msgIndex.Get(MessageKey(id, extended)) {
+			.Some(idx) => .Some(self.messages[idx])
+			.None => .None
+		}
+	}
+
+	/// Looks up a message definition by exact name.
+	pub fun FindMessageByName(self, name: String) -> ?DbcMessage {
+		match self.nameIndex.Get(name) {
+			.Some(idx) => .Some(self.messages[idx])
+			.None => .None
+		}
+	}
+
+	/// Returns the contiguous slice of signals belonging to `msg`.
+	pub fun MessageSignals(self, msg: DbcMessage) -> Slice[DbcSignal] {
+		self.signals.AsSlice()[msg.signalStart..msg.signalStart + msg.signalCount]
+	}
+
+	/// Allocates a zeroed `CanFrame` matching the given message ID, format, and length.
+	pub fun NewFrameForMessage(self, id: U32, extended: Bool) -> CanFrame ! CanError {
+		let msg = match self.FindMessage(id, extended) {
+			.Some(m) => m
+			.None => return .Err(MakeError(.InvalidId, "message ID not found in DBC"))
+		}
+		if msg.len > CAN_CLASSIC_MAX_LEN {
+			CanFrame.NewFd(msg.id, msg.extended, msg.len)
+		} else {
+			CanFrame.New(msg.id, msg.extended, msg.len)
+		}
+	}
+
+	/// Decodes all signals defined for `frame`'s message ID into a fresh list.
+	pub fun DecodeFrame(self, frame: CanFrame) -> List[DecodedSignal] ! CanError {
+		var out: List[DecodedSignal] = List.New()
+		match self.DecodeFrameInto(frame, var out) {
+			.Ok(_) => .Ok(out)
+			.Err(e) => .Err(e)
+		}
+	}
+
+	/// Decodes all signals defined for `frame`'s message ID into `dst` (after clearing it).
+	/// Returns the number of decoded signals written.
+	pub fun DecodeFrameInto(self, frame: CanFrame, var dst: List[DecodedSignal]) -> I64 ! CanError {
+		match frame.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let msg = match self.FindMessage(frame.id, frame.extended) {
+			.Some(m) => m
+			.None => return .Err(MakeError(.InvalidId, "message ID not found in DBC"))
+		}
+		if frame.len < msg.len {
+			return .Err(MakeError(.OutOfBounds, "frame length shorter than DBC message length"))
+		}
+		dst.Clear()
+		let frameSlice = frame.data.AsSlice()[0..frame.len as I64]
+		let start = msg.signalStart
+		let end = start + msg.signalCount
+		dst.Reserve(msg.signalCount)
+		var i = start
+		for i < end {
+			let sig = self.signals[i]
+			let raw = match ExtractSignalRaw(frameSlice, sig.startBit, sig.length, sig.byteOrder) {
+				.Ok(r) => r
+				.Err(e) => return .Err(e)
+			}
+			let val = RawToPhysical(raw, sig.isSigned, sig.length, sig.factor, sig.offset)
+			dst.Push(DecodedSignal{
+				name: sig.name
+				raw: raw
+				value: val
+				unit: sig.unit
+			})
+			i += 1
+		}
+		.Ok(msg.signalCount)
+	}
+
+	/// Encodes a single named signal's physical value into `frame`, preserving all other signal bits.
+	pub fun EncodeSignal(self, msgId: U32, extended: Bool, signalName: String, physicalValue: F64, var frame: CanFrame) -> Unit ! CanError {
+		let msg = match self.FindMessage(msgId, extended) {
+			.Some(m) => m
+			.None => return .Err(MakeError(.InvalidId, "message ID not found in DBC"))
+		}
+		match frame.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		if frame.len < msg.len {
+			return .Err(MakeError(.OutOfBounds, "frame length shorter than DBC message length"))
+		}
+		let start = msg.signalStart
+		let end = start + msg.signalCount
+		var foundIdx: I64 = -1
+		var i = start
+		for i < end {
+			if self.signals[i].name == signalName {
+				foundIdx = i
+				break
+			}
+			i += 1
+		}
+		if foundIdx < 0 {
+			return .Err(MakeError(.OutOfBounds, "signal name not found in message"))
+		}
+		let sig = self.signals[foundIdx]
+		let raw = match PhysicalToRaw(physicalValue, sig.isSigned, sig.length, sig.factor, sig.offset) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		InsertSignalRaw(var frame.data, frame.len, sig.startBit, sig.length, sig.byteOrder, raw)
+	}
+}

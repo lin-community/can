@@ -1,0 +1,10 @@
+[package]
+name = "can"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure Lin @NoGC CAN 2.0A/2.0B/CAN-FD frame codec and DBC signal parser/encoder."
+description_zh = "纯 Lin @NoGC CAN 2.0A/2.0B/CAN-FD 帧编解码与 DBC 信号解析/编码库。"
+license = "Apache-2.0"
+
+[dependencies]

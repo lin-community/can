@@ -1,0 +1,203 @@
+//! Zero-allocation `@NoGC` CAN 2.0A (11-bit), CAN 2.0B (29-bit), and CAN-FD frame types and codec.
+
+@file:NoGC
+
+/// Maximum valid 11-bit standard CAN identifier.
+pub const CAN_STD_ID_MAX: U32 = 0x7FFu32
+/// Maximum valid 29-bit extended CAN identifier.
+pub const CAN_EXT_ID_MAX: U32 = 0x1FFFFFFFu32
+/// Maximum payload length of a classic CAN 2.0 frame.
+pub const CAN_CLASSIC_MAX_LEN: U8 = 8u8
+/// Maximum payload length of a CAN-FD frame.
+pub const CAN_FD_MAX_LEN: U8 = 64u8
+/// Encoded wire header length in bytes: [id_be(4), len(1), flags(1), reserved(2)].
+pub const CAN_FRAME_HEADER_LEN: I64 = 8
+/// Maximum encoded wire frame size in bytes (header + 64-byte CAN-FD payload).
+pub const CAN_FRAME_MAX_WIRE_LEN: I64 = 72
+
+const WIRE_FLAG_EFF: U32 = 0x80000000u32
+const WIRE_FLAG_FD: U8 = 0x01u8
+
+/// `.rodata` DLC (0..15) to CAN/CAN-FD payload length lookup table.
+const DLC_TO_LEN: Slice[U8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 12u8, 16u8, 20u8, 24u8, 32u8, 48u8, 64u8]
+
+/// Fixed-size CAN 2.0A / 2.0B / CAN-FD frame.
+pub struct CanFrame {
+	pub id: U32
+	pub extended: Bool
+	pub fd: Bool
+	pub len: U8
+	pub data: Array[U8, 64]
+}
+
+/// Converts a CAN/CAN-FD DLC code (`0..15`) to payload byte length (`0..64`).
+/// Values above `15` are clamped to `64` per ISO 11898-1 saturation semantics.
+pub fun DlcToLen(dlc: U8) -> U8 {
+	if dlc >= 16u8 { return 64u8 }
+	DLC_TO_LEN[dlc as I64]
+}
+
+/// Converts a payload byte length (`0..8`, `12`, `16`, `20`, `24`, `32`, `48`, `64`) to its exact DLC code (`0..15`).
+pub fun LenToDlc(len: U8) -> U8 ! CanError {
+	if len <= 8u8 { return .Ok(len) }
+	if len == 12u8 { return .Ok(9u8) }
+	if len == 16u8 { return .Ok(10u8) }
+	if len == 20u8 { return .Ok(11u8) }
+	if len == 24u8 { return .Ok(12u8) }
+	if len == 32u8 { return .Ok(13u8) }
+	if len == 48u8 { return .Ok(14u8) }
+	if len == 64u8 { return .Ok(15u8) }
+	.Err(MakeError(.InvalidDlc, "payload length is not a valid CAN/CAN-FD DLC length"))
+}
+
+/// Returns `true` if `id` fits within 11-bit standard or 29-bit extended CAN ID space.
+pub fun IsValidFrameId(id: U32, extended: Bool) -> Bool {
+	if extended {
+		id <= CAN_EXT_ID_MAX
+	} else {
+		id <= CAN_STD_ID_MAX
+	}
+}
+
+/// Returns `true` if `len` is valid for a classic CAN (`<= 8`) or CAN-FD (`<= 64`, valid DLC length) frame.
+pub fun IsValidFrameLen(len: U8, fd: Bool) -> Bool {
+	if fd {
+		if len <= 8u8 { return true }
+		return len == 12u8 || len == 16u8 || len == 20u8 || len == 24u8 || len == 32u8 || len == 48u8 || len == 64u8
+	}
+	len <= CAN_CLASSIC_MAX_LEN
+}
+
+/// Encodes `frame` into the 72-byte stack buffer using big-endian 8-byte header + payload.
+/// Returns the exact number of bytes written (`8 + frame.len`).
+pub fun EncodeCanFrame(frame: CanFrame, var dst: Array[U8, 72]) -> I64 ! CanError {
+	match frame.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	var rawId = frame.id
+	if frame.extended {
+		rawId = rawId | WIRE_FLAG_EFF
+	}
+	dst[0] = (rawId >> 24u32 & 0xFFu32) as U8
+	dst[1] = (rawId >> 16u32 & 0xFFu32) as U8
+	dst[2] = (rawId >> 8u32 & 0xFFu32) as U8
+	dst[3] = (rawId & 0xFFu32) as U8
+	dst[4] = frame.len
+	dst[5] = if frame.fd { WIRE_FLAG_FD } else { 0u8 }
+	dst[6] = 0u8
+	dst[7] = 0u8
+	let n = frame.len as I64
+	var i: I64 = 0
+	for i < n {
+		dst[CAN_FRAME_HEADER_LEN + i] = frame.data[i]
+		i += 1
+	}
+	.Ok(CAN_FRAME_HEADER_LEN + n)
+}
+
+/// Decodes a wire-encoded CAN or CAN-FD frame produced by `EncodeCanFrame`.
+pub fun DecodeCanFrame(bytes: Slice[U8]) -> CanFrame ! CanError {
+	if bytes.Len() < CAN_FRAME_HEADER_LEN {
+		return .Err(MakeError(.OutOfBounds, "wire frame shorter than 8-byte header"))
+	}
+	let rawId = bytes[0] as U32 << 24u32 | bytes[1] as U32 << 16u32 | bytes[2] as U32 << 8u32 | bytes[3] as U32
+	let extended = rawId & WIRE_FLAG_EFF != 0u32
+	let id = rawId & 0x7FFFFFFFu32
+	let frameLen = bytes[4]
+	let flags = bytes[5]
+	if flags & ~WIRE_FLAG_FD != 0u8 {
+		return .Err(MakeError(.InvalidDlc, "unknown wire frame flags"))
+	}
+	let fd = flags & WIRE_FLAG_FD != 0u8
+	if !IsValidFrameId(id, extended) {
+		return .Err(MakeError(.InvalidId, "CAN frame ID out of range"))
+	}
+	if !IsValidFrameLen(frameLen, fd) {
+		return .Err(MakeError(.InvalidDlc, "CAN frame length invalid for frame type"))
+	}
+	if bytes[6] != 0u8 || bytes[7] != 0u8 {
+		return .Err(MakeError(.InvalidDlc, "non-zero reserved header bytes"))
+	}
+	let n = frameLen as I64
+	if bytes.Len() < CAN_FRAME_HEADER_LEN + n {
+		return .Err(MakeError(.OutOfBounds, "wire frame truncated before payload end"))
+	}
+	if bytes.Len() != CAN_FRAME_HEADER_LEN + n {
+		return .Err(MakeError(.OutOfBounds, "wire frame contains trailing bytes"))
+	}
+	var data: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < n {
+		data[i] = bytes[CAN_FRAME_HEADER_LEN + i]
+		i += 1
+	}
+	.Ok(CanFrame{
+		id: id
+		extended: extended
+		fd: fd
+		len: frameLen
+		data: data
+	})
+}
+
+def CanFrame {
+	/// Constructs a validated classic CAN 2.0A/2.0B frame with zeroed data buffer.
+	pub fun New(id: U32, extended: Bool, len: U8) -> CanFrame ! CanError {
+		if !IsValidFrameId(id, extended) {
+			return .Err(MakeError(.InvalidId, "CAN frame ID out of range"))
+		}
+		if !IsValidFrameLen(len, false) {
+			return .Err(MakeError(.InvalidDlc, "classic CAN frame length must be 0..8"))
+		}
+		.Ok(CanFrame{
+			id: id
+			extended: extended
+			fd: false
+			len: len
+			data: Array.Zero()
+		})
+	}
+
+	/// Constructs a validated CAN-FD frame with zeroed data buffer.
+	pub fun NewFd(id: U32, extended: Bool, len: U8) -> CanFrame ! CanError {
+		if !IsValidFrameId(id, extended) {
+			return .Err(MakeError(.InvalidId, "CAN-FD frame ID out of range"))
+		}
+		if !IsValidFrameLen(len, true) {
+			return .Err(MakeError(.InvalidDlc, "CAN-FD frame length must be 0..8, 12, 16, 20, 24, 32, 48, or 64"))
+		}
+		.Ok(CanFrame{
+			id: id
+			extended: extended
+			fd: true
+			len: len
+			data: Array.Zero()
+		})
+	}
+
+	/// Validates frame identifier range and payload length.
+	pub fun Validate(self) -> Unit ! CanError {
+		if !IsValidFrameId(self.id, self.extended) {
+			return .Err(MakeError(.InvalidId, "CAN frame ID out of range"))
+		}
+		if !IsValidFrameLen(self.len, self.fd) {
+			return .Err(MakeError(.InvalidDlc, "CAN frame length invalid for frame type"))
+		}
+		.Ok({})
+	}
+
+	/// Returns the exact DLC code corresponding to `self.len`.
+	pub fun Dlc(self) -> U8 ! CanError {
+		LenToDlc(self.len)
+	}
+
+	/// Zeroes all 64 payload bytes in `self.data`.
+	pub fun ClearData(var self) {
+		var i: I64 = 0
+		for i < 64 {
+			self.data[i] = 0u8
+			i += 1
+		}
+	}
+}

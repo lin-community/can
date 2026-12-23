@@ -1,0 +1,246 @@
+//! Zero-allocation `@NoGC` Intel (`@1`) and Motorola (`@0`) CAN signal bit extraction, insertion, and scaling.
+
+@file:NoGC
+
+import core.math
+
+/// Signal byte order as defined by the Vector DBC specification.
+pub enum ByteOrder {
+	/// Intel little-endian (`@1`): `startBit` is the LSB; bit position increments linearly upward.
+	LittleEndian
+	/// Motorola big-endian (`@0`): `startBit` is the MSB; bits descend `7..0` per byte then continue at `bit 7` of the next byte.
+	BigEndian
+}
+
+const TWO_POW_64: F64 = 18446744073709551616.0
+const TWO_POW_63: F64 = 9223372036854775808.0
+
+/// Returns a bitmask with the lowest `length` bits set (`length` in `1..64`).
+@Inline
+pub fun BitMask(length: U8) -> U64 {
+	if length >= 64u8 {
+		0xFFFFFFFFFFFFFFFFu64
+	} else {
+		(1u64 << length as U64) - 1u64
+	}
+}
+
+/// Checks whether a signal fits completely inside a frame of `frameLen` bytes (0..64).
+pub fun SignalFitsFrame(startBit: U16, length: U8, order: ByteOrder, frameLen: U8) -> Bool {
+	if length == 0u8 || length > 64u8 || frameLen > 64u8 { return false }
+	let totalBits = frameLen as I64 * 8
+	let start = startBit as I64
+	if start >= totalBits { return false }
+	match order {
+		.LittleEndian => start + length as I64 <= totalBits
+		.BigEndian => {
+			var byteIdx = start / 8
+			var bitInByte = start % 8
+			var rem = length as I64
+			for rem > 0 {
+				if byteIdx >= frameLen as I64 { return false }
+				let avail = bitInByte + 1
+				if rem <= avail { return true }
+				rem -= avail
+				byteIdx += 1
+				bitInByte = 7
+			}
+			true
+		}
+	}
+}
+
+/// Extracts an unsigned raw bitfield of width `length` (1..64) from `data`.
+/// Byte-chunked for throughput with zero heap allocations.
+pub fun ExtractSignalRaw(data: Slice[U8], startBit: U16, length: U8, order: ByteOrder) -> U64 ! CanError {
+	if length == 0u8 || length > 64u8 {
+		return .Err(MakeError(.OutOfBounds, "signal bit length must be in 1..64"))
+	}
+	let nBytes = data.Len()
+	if nBytes > 64 {
+		return .Err(MakeError(.OutOfBounds, "frame data exceeds 64 bytes"))
+	}
+	let start = startBit as I64
+	if start >= nBytes * 8 {
+		return .Err(MakeError(.OutOfBounds, "signal startBit exceeds frame length"))
+	}
+	match order {
+		.LittleEndian => {
+			let lenI = length as I64
+			if start + lenI > nBytes * 8 {
+				return .Err(MakeError(.OutOfBounds, "Intel signal extends beyond frame length"))
+			}
+			var byteIdx = start / 8
+			var bitOff = start % 8
+			var rem = lenI
+			var shift: I64 = 0
+			var acc: U64 = 0u64
+			for rem > 0 {
+				let avail = 8 - bitOff
+				let take = if rem < avail { rem } else { avail }
+				let mask = ((1u64 << take as U64) - 1u64) as U8
+				let chunk = (data[byteIdx] >> bitOff as U8 & mask) as U64
+				acc = acc | chunk << shift as U64
+				rem -= take
+				shift += take
+				byteIdx += 1
+				bitOff = 0
+			}
+			.Ok(acc)
+		}
+		.BigEndian => {
+			var byteIdx = start / 8
+			var bitInByte = start % 8
+			var rem = length as I64
+			var acc: U64 = 0u64
+			for rem > 0 {
+				if byteIdx >= nBytes {
+					return .Err(MakeError(.OutOfBounds, "Motorola signal extends beyond frame length"))
+				}
+				let avail = bitInByte + 1
+				let take = if rem < avail { rem } else { avail }
+				let rshift = (avail - take) as U8
+				let mask = ((1u64 << take as U64) - 1u64) as U8
+				let chunk = (data[byteIdx] >> rshift & mask) as U64
+				acc = acc << take as U64 | chunk
+				rem -= take
+				byteIdx += 1
+				bitInByte = 7
+			}
+			.Ok(acc)
+		}
+	}
+}
+
+/// Inserts the lowest `length` bits (1..64) of `value` into `data[0..frameLen]`, preserving all other bits.
+pub fun InsertSignalRaw(var data: Array[U8, 64], frameLen: U8, startBit: U16, length: U8, order: ByteOrder, value: U64) -> Unit ! CanError {
+	if length == 0u8 || length > 64u8 {
+		return .Err(MakeError(.OutOfBounds, "signal bit length must be in 1..64"))
+	}
+	if frameLen > 64u8 {
+		return .Err(MakeError(.OutOfBounds, "frame length exceeds 64 bytes"))
+	}
+	let nBytes = frameLen as I64
+	let start = startBit as I64
+	if start >= nBytes * 8 {
+		return .Err(MakeError(.OutOfBounds, "signal startBit exceeds frame length"))
+	}
+	let masked = value & BitMask(length)
+	match order {
+		.LittleEndian => {
+			let lenI = length as I64
+			if start + lenI > nBytes * 8 {
+				return .Err(MakeError(.OutOfBounds, "Intel signal extends beyond frame length"))
+			}
+			var byteIdx = start / 8
+			var bitOff = start % 8
+			var rem = lenI
+			var shift: I64 = 0
+			for rem > 0 {
+				let avail = 8 - bitOff
+				let take = if rem < avail { rem } else { avail }
+				let fieldMask = ((1u64 << take as U64) - 1u64) as U8
+				let shiftedMask = (fieldMask << bitOff as U8) as U8
+				let chunk = (masked >> shift as U64) as U8 & fieldMask
+				let cur = data[byteIdx]
+				data[byteIdx] = cur & ~shiftedMask | chunk << bitOff as U8
+				rem -= take
+				shift += take
+				byteIdx += 1
+				bitOff = 0
+			}
+			.Ok({})
+		}
+		.BigEndian => {
+			if !SignalFitsFrame(startBit, length, .BigEndian, frameLen) {
+				return .Err(MakeError(.OutOfBounds, "Motorola signal extends beyond frame length"))
+			}
+			var byteIdx = start / 8
+			var bitInByte = start % 8
+			var rem = length as I64
+			for rem > 0 {
+				let avail = bitInByte + 1
+				let take = if rem < avail { rem } else { avail }
+				let rshift = (avail - take) as U8
+				let fieldMask = ((1u64 << take as U64) - 1u64) as U8
+				let shiftedMask = (fieldMask << rshift) as U8
+				let srcShift = (rem - take) as U64
+				let chunk = (masked >> srcShift) as U8 & fieldMask
+				let cur = data[byteIdx]
+				data[byteIdx] = cur & ~shiftedMask | chunk << rshift
+				rem -= take
+				byteIdx += 1
+				bitInByte = 7
+			}
+			.Ok({})
+		}
+	}
+}
+
+/// Sign-extends the lowest `length` bits (1..64) of `raw` to a two's-complement `I64`.
+@Inline
+pub fun SignExtend(raw: U64, length: U8) -> I64 {
+	if length >= 64u8 { return raw as I64 }
+	if length == 0u8 { return 0 }
+	let masked = raw & BitMask(length)
+	let signBit = 1u64 << (length - 1u8) as U64
+	if masked & signBit != 0u64 {
+		let ext = masked | 0xFFFFFFFFFFFFFFFFu64 << length as U64
+		ext as I64
+	} else {
+		masked as I64
+	}
+}
+
+/// Converts raw extracted signal bits to a physical engineering value (`raw * factor + offset`).
+@Inline
+pub fun RawToPhysical(raw: U64, isSigned: Bool, length: U8, factor: F64, offset: F64) -> F64 {
+	if isSigned {
+		SignExtend(raw, length) as F64 * factor + offset
+	} else {
+		(raw & BitMask(length)) as F64 * factor + offset
+	}
+}
+
+/// Converts a physical engineering value to raw signal bits (`round((physical - offset) / factor)`).
+/// Returns `.OutOfBounds` if `factor` is zero/non-finite or the rounded integer overflows `length` bits.
+pub fun PhysicalToRaw(physical: F64, isSigned: Bool, length: U8, factor: F64, offset: F64) -> U64 ! CanError {
+	if length == 0u8 || length > 64u8 {
+		return .Err(MakeError(.OutOfBounds, "signal bit length must be in 1..64"))
+	}
+	if factor == 0.0 || !math.IsFinite(factor) || !math.IsFinite(offset) || !math.IsFinite(physical) {
+		return .Err(MakeError(.OutOfBounds, "invalid non-finite physical value, offset, or zero factor"))
+	}
+	let scaled = math.Round((physical - offset) / factor)
+	if !math.IsFinite(scaled) {
+		return .Err(MakeError(.OutOfBounds, "scaled signal value is not finite"))
+	}
+	if isSigned {
+		if length == 64u8 {
+			if scaled < -TWO_POW_63 || scaled >= TWO_POW_63 {
+				return .Err(MakeError(.OutOfBounds, "signed 64-bit signal value out of range"))
+			}
+			let iv = scaled as I64
+			return .Ok(iv as U64)
+		}
+		let minRaw = -((1u64 << (length - 1u8) as U64) as F64)
+		let maxRaw = ((1u64 << (length - 1u8) as U64) - 1u64) as F64
+		if scaled < minRaw || scaled > maxRaw {
+			return .Err(MakeError(.OutOfBounds, "signed signal value out of range"))
+		}
+		let iv = scaled as I64
+		.Ok(iv as U64 & BitMask(length))
+	} else {
+		if length == 64u8 {
+			if scaled < 0.0 || scaled >= TWO_POW_64 {
+				return .Err(MakeError(.OutOfBounds, "unsigned 64-bit signal value out of range"))
+			}
+			return .Ok(scaled as U64)
+		}
+		let maxRaw = ((1u64 << length as U64) - 1u64) as F64
+		if scaled < 0.0 || scaled > maxRaw {
+			return .Err(MakeError(.OutOfBounds, "unsigned signal value out of range"))
+		}
+		.Ok(scaled as U64 & BitMask(length))
+	}
+}

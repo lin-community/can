@@ -1,0 +1,530 @@
+//! Four-layer verification suite for `can` (Layer 1 golden vectors, differential test, Layer 2 adversarial, Layer 3 stress & `--race`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+// Deterministic xorshift64 PRNG (zero global state, safe under `--race`).
+fun NextRng(var state: U64) -> U64 {
+	var x = state
+	x = x ^ x << 13u64
+	x = x ^ x >> 7u64
+	x = x ^ x << 17u64
+	state = x
+	x
+}
+
+// Naive bit-by-bit reference extractor for differential testing against byte-chunked fast path.
+fun NaiveExtractRaw(data: Slice[U8], startBit: U16, length: U8, order: ByteOrder) -> U64 {
+	let lenI = length as I64
+	var acc: U64 = 0u64
+	match order {
+		.LittleEndian => {
+			var i: I64 = 0
+			for i < lenI {
+				let p = startBit as I64 + i
+				let bit = (data[p / 8] >> (p % 8) as U8 & 1u8) as U64
+				acc = acc | bit << i as U64
+				i += 1
+			}
+		}
+		.BigEndian => {
+			var byteIdx = startBit as I64 / 8
+			var bitInByte = startBit as I64 % 8
+			var i: I64 = 0
+			for i < lenI {
+				let bit = (data[byteIdx] >> bitInByte as U8 & 1u8) as U64
+				acc = acc << 1u64 | bit
+				if bitInByte == 0 {
+					byteIdx += 1
+					bitInByte = 7
+				} else {
+					bitInByte -= 1
+				}
+				i += 1
+			}
+		}
+	}
+	acc
+}
+
+// Naive bit-by-bit reference inserter for differential testing.
+fun NaiveInsertRaw(var data: Array[U8, 64], startBit: U16, length: U8, order: ByteOrder, value: U64) {
+	let lenI = length as I64
+	match order {
+		.LittleEndian => {
+			var i: I64 = 0
+			for i < lenI {
+				let p = startBit as I64 + i
+				let bIdx = p / 8
+				let bOff = (p % 8) as U8
+				let mask = 1u8 << bOff
+				let bit = (value >> i as U64 & 1u64) as U8
+				data[bIdx] = data[bIdx] & ~mask | bit << bOff
+				i += 1
+			}
+		}
+		.BigEndian => {
+			var byteIdx = startBit as I64 / 8
+			var bitInByte = startBit as I64 % 8
+			var i: I64 = 0
+			for i < lenI {
+				let srcShift = (lenI - 1 - i) as U64
+				let bit = (value >> srcShift & 1u64) as U8
+				let bOff = bitInByte as U8
+				let mask = 1u8 << bOff
+				data[byteIdx] = data[byteIdx] & ~mask | bit << bOff
+				if bitInByte == 0 {
+					byteIdx += 1
+					bitInByte = 7
+				} else {
+					bitInByte -= 1
+				}
+				i += 1
+			}
+		}
+	}
+}
+
+fun SampleDbc() -> String {
+	"VERSION \"\"\r\n" + "NS_ :\r\n" + "BS_:\r\n" + "BU_: ECM ABS BMS\r\n" + "BO_TX_BU_ 256 : ECM;\r\n" + "BO_ 256 EngineData: 8 ECM\r\n" + " SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383.75] \"rpm\" ABS\r\n" + " SG_ EngineTorque : 16|12@1- (0.5,-50) [-1074|973.5] \"Nm\" ABS\r\n" + " SG_ CoolantTemp : 39|8@0- (1,-40) [-168|87] \"deg C\" ABS\r\n" + " SG_ ThrottlePos : 47|10@0+ (0.1,0) [0|100] \"%\" ABS\r\n" + "BO_ 2566844672 J1939EEC1: 8 ECM\r\n" + " SG_ WheelSpeed : 7|16@0+ (0.00390625,0) [0|255.996] \"km/h\" Vector__XXX\r\n" + " SG_ BrakeActive : 16|1@1+ (1,0) [0|1] \"\" ABS\r\n" + "BO_ 512 FdTelemetry: 64 BMS\r\n" + " SG_ PackVoltage : 0|24@1+ (0.001,0) [0|16777.215] \"V\" Vector__XXX\r\n" + " SG_ CellTempMin : 248|12@0- (0.1,0) [-204.8|204.7] \"C\" Vector__XXX\r\n" + " SG_ TailCounter : 496|16@1+ (1,0) [0|65535] \"cnt\" Vector__XXX\r\n" + "CM_ BO_ 256 \"Engine telemetry\";\r\n" + "VAL_ 256 CoolantTemp 0 \"Min\";\r\n"
+}
+
+// Placed first per C19 (#ISSUE-061/062/063/069).
+@Test
+fun TestConcurrentRaceStress(t: ^testing.Test) {
+	let dbc = t.AssertOk(ParseDbc(SampleDbc()))
+	let workers: I64 = 4
+	let iters: I64 = 250
+	var handles: List[Task[I64]] = List.New()
+	var w: I64 = 0
+	for w < workers {
+		let workerId = w
+		let sharedDbc = dbc
+		let h = spawn {
+			var okCount: I64 = 0
+			var wire: Array[U8, 72] = Array.Zero()
+			var decodedBuf: List[DecodedSignal] = List.New()
+			var i: I64 = 0
+			for i < iters {
+				var frame = match sharedDbc.NewFrameForMessage(512u32, false) {
+					.Ok(f) => f
+					.Err(_) => {
+						i += 1
+						continue
+					}
+				}
+				let voltage = 380.0 + (workerId * 10 + i % 50) as F64 * 0.5
+				let temp = -15.0 + (i % 40) as F64 * 1.2
+				let cnt = (workerId * 1000 + i) as F64
+				var encOk = true
+				match sharedDbc.EncodeSignal(512u32, false, "PackVoltage", voltage, var frame) {
+					.Ok(_) => {}
+					.Err(_) => {
+						encOk = false
+					}
+				}
+				match sharedDbc.EncodeSignal(512u32, false, "CellTempMin", temp, var frame) {
+					.Ok(_) => {}
+					.Err(_) => {
+						encOk = false
+					}
+				}
+				match sharedDbc.EncodeSignal(512u32, false, "TailCounter", cnt, var frame) {
+					.Ok(_) => {}
+					.Err(_) => {
+						encOk = false
+					}
+				}
+				var wireOk = false
+				var wireLen: I64 = 0
+				match EncodeCanFrame(frame, var wire) {
+					.Ok(n) => {
+						wireLen = n
+						wireOk = n == 72
+					}
+					.Err(_) => {}
+				}
+				var roundOk = false
+				if encOk && wireOk {
+					match DecodeCanFrame(wire.AsSlice()[0..wireLen]) {
+						.Ok(rt) => {
+							match sharedDbc.DecodeFrameInto(rt, var decodedBuf) {
+								.Ok(count) => {
+									if count == 3 && math.Abs(decodedBuf[0].value - voltage) < 0.001 && math.Abs(decodedBuf[1].value - temp) < 0.06 && math.Abs(decodedBuf[2].value - cnt) < 1e-9 {
+										roundOk = true
+									}
+								}
+								.Err(_) => {}
+							}
+						}
+						.Err(_) => {}
+					}
+				}
+				if roundOk {
+					okCount += 1
+				}
+				i += 1
+			}
+			okCount
+		}
+		handles.Push(h)
+		w += 1
+	}
+	var total: I64 = 0
+	var idx: I64 = 0
+	for idx < handles.Len() {
+		total += handles[idx].Join()
+		idx += 1
+	}
+	t.Equal(total, workers * iters)
+}
+
+@Test
+fun TestDlcAndLenConversions(t: ^testing.Test) {
+	let expectedLens: Slice[U8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 12u8, 16u8, 20u8, 24u8, 32u8, 48u8, 64u8]
+	var dlc: U8 = 0u8
+	for dlc < 16u8 {
+		let l = DlcToLen(dlc)
+		t.Equal(l, expectedLens[dlc as I64])
+		let back = t.AssertOk(LenToDlc(l))
+		t.Equal(back, dlc)
+		dlc += 1u8
+	}
+	t.Equal(DlcToLen(16u8), 64u8)
+	t.Equal(DlcToLen(255u8), 64u8)
+
+	// Invalid CAN-FD lengths must fail with InvalidDlc.
+	let badLens: Slice[U8] = [9u8, 10u8, 11u8, 13u8, 14u8, 15u8, 17u8, 23u8, 31u8, 47u8, 63u8, 65u8, 255u8]
+	var i: I64 = 0
+	for i < badLens.Len() {
+		let err = t.AssertErr(LenToDlc(badLens[i]))
+		t.Equal(err.kind, CanErrorKind.InvalidDlc)
+		i += 1
+	}
+}
+
+@Test
+fun TestFrameWireRoundTrip(t: ^testing.Test) {
+	var wire: Array[U8, 72] = Array.Zero()
+
+	// Classic 11-bit standard frame at max ID 0x7FF.
+	var fStd = t.AssertOk(CanFrame.New(0x7FFu32, false, 8u8))
+	fStd.data[0] = 0xDEu8
+	fStd.data[1] = 0xADu8
+	fStd.data[7] = 0xEFu8
+	let nStd = t.AssertOk(EncodeCanFrame(fStd, var wire))
+	t.Equal(nStd, 16)
+	let dStd = t.AssertOk(DecodeCanFrame(wire.AsSlice()[0..nStd]))
+	t.Equal(dStd.id, 0x7FFu32)
+	t.Equal(dStd.extended, false)
+	t.Equal(dStd.fd, false)
+	t.Equal(dStd.len, 8u8)
+	t.Equal(dStd.data[0], 0xDEu8)
+	t.Equal(dStd.data[1], 0xADu8)
+	t.Equal(dStd.data[7], 0xEFu8)
+
+	// Extended 29-bit J1939 frame inside 64-byte CAN-FD payload.
+	var fFd = t.AssertOk(CanFrame.NewFd(0x1FFFFFFFu32, true, 64u8))
+	var k: I64 = 0
+	for k < 64 {
+		fFd.data[k] = (k * 3 + 7 & 0xFF) as U8
+		k += 1
+	}
+	let nFd = t.AssertOk(EncodeCanFrame(fFd, var wire))
+	t.Equal(nFd, 72)
+	let dFd = t.AssertOk(DecodeCanFrame(wire.AsSlice()[0..nFd]))
+	t.Equal(dFd.id, 0x1FFFFFFFu32)
+	t.Equal(dFd.extended, true)
+	t.Equal(dFd.fd, true)
+	t.Equal(dFd.len, 64u8)
+	k = 0
+	for k < 64 {
+		t.Equal(dFd.data[k], (k * 3 + 7 & 0xFF) as U8)
+		k += 1
+	}
+}
+
+@Test
+fun TestGoldenIntelAndMotorolaVectors(t: ^testing.Test) {
+	// Intel (@1) cross-byte unaligned: startBit=3, length=12 spanning bytes 0..1.
+	// Raw 0xABC = bits [11..0]:
+	//   byte 0 bits [7..3] = 0xBC & 0x1F = 0x1C -> (0x1C << 3) = 0xE0
+	//   byte 1 bits [6..0] = (0xABC >> 5) = 0x55
+	var buf: Array[U8, 64] = Array.Zero()
+	buf[0] = 0xE5u8
+	buf[1] = 0xD5u8
+	let intelRaw = t.AssertOk(ExtractSignalRaw(buf.AsSlice()[0..8], 3u16, 12u8, .LittleEndian))
+	t.Equal(intelRaw, 0xABCu64)
+	t.AssertOk(InsertSignalRaw(var buf, 8u8, 3u16, 12u8, .LittleEndian, 0x123u64))
+	t.Equal(buf[0] & 0x07u8, 0x05u8)
+	t.Equal(buf[1] & 0x80u8, 0x80u8)
+	t.Equal(t.AssertOk(ExtractSignalRaw(buf.AsSlice()[0..8], 3u16, 12u8, .LittleEndian)), 0x123u64)
+
+	// Motorola (@0) aligned 16-bit: startBit=7, length=16 -> byte 0 high, byte 1 low.
+	var mot: Array[U8, 64] = Array.Zero()
+	mot[0] = 0x12u8
+	mot[1] = 0x34u8
+	t.Equal(t.AssertOk(ExtractSignalRaw(mot.AsSlice()[0..8], 7u16, 16u8, .BigEndian)), 0x1234u64)
+
+	// Motorola (@0) unaligned 12-bit: startBit=3, length=12 -> byte 0 low nibble, byte 1 full.
+	mot[0] = 0xFAu8
+	mot[1] = 0xBCu8
+	t.Equal(t.AssertOk(ExtractSignalRaw(mot.AsSlice()[0..8], 3u16, 12u8, .BigEndian)), 0xABCu64)
+	t.AssertOk(InsertSignalRaw(var mot, 8u8, 3u16, 12u8, .BigEndian, 0x567u64))
+	t.Equal(mot[0], 0xF5u8)
+	t.Equal(mot[1], 0x67u8)
+
+	// Motorola (@0) unaligned 10-bit: startBit=12 (byte 1 bit 4), length=10 -> byte 1 [4..0] + byte 2 [7..3].
+	var mot2: Array[U8, 64] = Array.Zero()
+	mot2[1] = 0xFFu8
+	mot2[2] = 0x07u8
+	t.AssertOk(InsertSignalRaw(var mot2, 8u8, 12u16, 10u8, .BigEndian, 0x2A5u64))
+	t.Equal(t.AssertOk(ExtractSignalRaw(mot2.AsSlice()[0..8], 12u16, 10u8, .BigEndian)), 0x2A5u64)
+	t.Equal(mot2[1] & 0xE0u8, 0xE0u8)
+	t.Equal(mot2[2] & 0x07u8, 0x07u8)
+
+	// Negative signed values (two's complement).
+	t.Equal(SignExtend(1u64, 1u8), -1)
+	t.Equal(SignExtend(0x80u64, 8u8), -128)
+	t.Equal(SignExtend(0xFFFu64, 12u8), -1)
+	t.Equal(SignExtend(0x800u64, 12u8), -2048)
+	t.Equal(SignExtend(0x8000u64, 16u8), -32768)
+	t.Equal(SignExtend(0xFFFFFFFF80000000u64, 32u8), -2147483648)
+	t.Equal(SignExtend(0xFFFFFFFFFFFFFFFFu64, 64u8), -1)
+
+	// 64-bit full-width signal at tail of 64-byte CAN-FD frame (bytes 56..63).
+	var fd64: Array[U8, 64] = Array.Zero()
+	let magic64: U64 = 0x0123456789ABCDEFu64
+	t.AssertOk(InsertSignalRaw(var fd64, 64u8, 448u16, 64u8, .LittleEndian, magic64))
+	t.Equal(t.AssertOk(ExtractSignalRaw(fd64.AsSlice()[0..64], 448u16, 64u8, .LittleEndian)), magic64)
+	t.AssertOk(InsertSignalRaw(var fd64, 64u8, 455u16, 64u8, .BigEndian, magic64))
+	t.Equal(t.AssertOk(ExtractSignalRaw(fd64.AsSlice()[0..64], 455u16, 64u8, .BigEndian)), magic64)
+}
+
+@Test
+fun TestDifferentialAgainstNaiveBitReference(t: ^testing.Test) {
+	var rng: U64 = 0xC0FFEE123456789Au64
+	var i: I64 = 0
+	for i < 300 {
+		let isFd = NextRng(var rng) & 1u64 == 1u64
+		let frameLen: U8 = if isFd { 64u8 } else { 8u8 }
+		let isMot = NextRng(var rng) & 1u64 == 1u64
+		let order = if isMot { ByteOrder.BigEndian } else { ByteOrder.LittleEndian }
+		let length = (NextRng(var rng) % 64u64 + 1u64) as U8
+		let maxStart = frameLen as U64 * 8u64
+		let startBit = (NextRng(var rng) % maxStart) as U16
+		if !SignalFitsFrame(startBit, length, order, frameLen) { continue }
+		var fastBuf: Array[U8, 64] = Array.Zero()
+		var naiveBuf: Array[U8, 64] = Array.Zero()
+		var b: I64 = 0
+		for b < frameLen as I64 {
+			let v = (NextRng(var rng) & 0xFFu64) as U8
+			fastBuf[b] = v
+			naiveBuf[b] = v
+			b += 1
+		}
+		let val = NextRng(var rng) & BitMask(length)
+		t.AssertOk(InsertSignalRaw(var fastBuf, frameLen, startBit, length, order, val))
+		NaiveInsertRaw(var naiveBuf, startBit, length, order, val)
+		b = 0
+		for b < frameLen as I64 {
+			t.Equal(fastBuf[b], naiveBuf[b])
+			b += 1
+		}
+		let fastOut = t.AssertOk(ExtractSignalRaw(fastBuf.AsSlice()[0..frameLen as I64], startBit, length, order))
+		let naiveOut = NaiveExtractRaw(naiveBuf.AsSlice()[0..frameLen as I64], startBit, length, order)
+		t.Equal(fastOut, naiveOut)
+		t.Equal(fastOut, val)
+		i += 1
+	}
+}
+
+@Test
+fun TestDbcParseAndBidirectionalEncodeDecode(t: ^testing.Test) {
+	let dbc = t.AssertOk(ParseDbc(SampleDbc()))
+	t.Equal(dbc.MessageCount(), 3)
+	t.Equal(dbc.SignalCount(), 9)
+
+	// Verify classic message lookup (including J1939 extended 29-bit ID = 0x18FEF100).
+	let extMsg = t.AssertSome(dbc.FindMessage(0x18FEF100u32, true))
+	t.Equal(extMsg.name, "J1939EEC1")
+	t.Equal(extMsg.len, 8u8)
+	t.Equal(dbc.FindMessageByName("EngineData").IsSome(), true)
+
+	// Classic EngineData round-trip preserving sibling signals.
+	var frame = t.AssertOk(dbc.NewFrameForMessage(256u32, false))
+	t.AssertOk(dbc.EncodeSignal(256u32, false, "EngineSpeed", 3456.25, var frame))
+	t.AssertOk(dbc.EncodeSignal(256u32, false, "EngineTorque", -125.5, var frame))
+	t.AssertOk(dbc.EncodeSignal(256u32, false, "CoolantTemp", -12.0, var frame))
+	t.AssertOk(dbc.EncodeSignal(256u32, false, "ThrottlePos", 73.4, var frame))
+
+	let decoded = t.AssertOk(dbc.DecodeFrame(frame))
+	t.Equal(decoded.Len(), 4)
+	t.Assert(math.Abs(decoded[0].value - 3456.25) < 0.13)
+	t.Equal(decoded[0].unit, "rpm")
+	t.Assert(math.Abs(decoded[1].value - -125.5) < 0.26)
+	t.Equal(decoded[1].unit, "Nm")
+	t.Assert(math.Abs(decoded[2].value - -12.0) < 0.51)
+	t.Equal(decoded[2].unit, "deg C")
+	t.Assert(math.Abs(decoded[3].value - 73.4) < 0.06)
+	t.Equal(decoded[3].unit, "%")
+
+	// Extended J1939 frame decode.
+	var jFrame = t.AssertOk(dbc.NewFrameForMessage(0x18FEF100u32, true))
+	t.AssertOk(dbc.EncodeSignal(0x18FEF100u32, true, "WheelSpeed", 88.5, var jFrame))
+	t.AssertOk(dbc.EncodeSignal(0x18FEF100u32, true, "BrakeActive", 1.0, var jFrame))
+	let jDecoded = t.AssertOk(dbc.DecodeFrame(jFrame))
+	t.Equal(jDecoded.Len(), 2)
+	t.Assert(math.Abs(jDecoded[0].value - 88.5) < 0.005)
+	t.Equal(jDecoded[1].raw, 1u64)
+}
+
+@Test
+fun TestAdversarialFrameAndSignalValidation(t: ^testing.Test) {
+	// Invalid 11-bit and 29-bit IDs.
+	t.Equal(t.AssertErr(CanFrame.New(0x800u32, false, 8u8)).kind, CanErrorKind.InvalidId)
+	t.Equal(t.AssertErr(CanFrame.New(0x20000000u32, true, 8u8)).kind, CanErrorKind.InvalidId)
+	t.Equal(t.AssertErr(CanFrame.NewFd(0x800u32, false, 12u8)).kind, CanErrorKind.InvalidId)
+	t.Equal(t.AssertErr(CanFrame.NewFd(0x20000000u32, true, 12u8)).kind, CanErrorKind.InvalidId)
+
+	// Invalid classic & FD payload lengths.
+	t.Equal(t.AssertErr(CanFrame.New(1u32, false, 9u8)).kind, CanErrorKind.InvalidDlc)
+	t.Equal(t.AssertErr(CanFrame.NewFd(1u32, false, 10u8)).kind, CanErrorKind.InvalidDlc)
+	t.Equal(t.AssertErr(CanFrame.NewFd(1u32, false, 65u8)).kind, CanErrorKind.InvalidDlc)
+
+	// Wire decode corruption.
+	var wire: Array[U8, 72] = Array.Zero()
+	let valid = t.AssertOk(CanFrame.New(0x100u32, false, 4u8))
+	let wireLen = t.AssertOk(EncodeCanFrame(valid, var wire))
+	t.Equal(t.AssertErr(DecodeCanFrame(wire.AsSlice()[0..4])).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(DecodeCanFrame(wire.AsSlice()[0..wireLen - 1])).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(DecodeCanFrame(wire.AsSlice()[0..wireLen + 1])).kind, CanErrorKind.OutOfBounds)
+	wire[5] = 0x80u8
+	t.Equal(t.AssertErr(DecodeCanFrame(wire.AsSlice()[0..wireLen])).kind, CanErrorKind.InvalidDlc)
+	wire[5] = 0u8
+	wire[6] = 1u8
+	t.Equal(t.AssertErr(DecodeCanFrame(wire.AsSlice()[0..wireLen])).kind, CanErrorKind.InvalidDlc)
+
+	// Signal bounds & width > 64.
+	var data: Array[U8, 64] = Array.Zero()
+	t.Equal(t.AssertErr(ExtractSignalRaw(data.AsSlice()[0..8], 0u16, 0u8, .LittleEndian)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(ExtractSignalRaw(data.AsSlice()[0..8], 0u16, 65u8, .LittleEndian)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(ExtractSignalRaw(data.AsSlice()[0..8], 60u16, 8u8, .LittleEndian)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(ExtractSignalRaw(data.AsSlice()[0..8], 64u16, 1u8, .BigEndian)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(ExtractSignalRaw(data.AsSlice()[0..8], 56u16, 2u8, .BigEndian)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(InsertSignalRaw(var data, 8u8, 0u16, 65u8, .BigEndian, 1u64)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(InsertSignalRaw(var data, 8u8, 60u16, 5u8, .LittleEndian, 1u64)).kind, CanErrorKind.OutOfBounds)
+
+	// PhysicalToRaw edge cases.
+	t.Equal(t.AssertErr(PhysicalToRaw(10.0, false, 8u8, 0.0, 0.0)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(PhysicalToRaw(256.0, false, 8u8, 1.0, 0.0)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(PhysicalToRaw(-1.0, false, 8u8, 1.0, 0.0)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(PhysicalToRaw(128.0, true, 8u8, 1.0, 0.0)).kind, CanErrorKind.OutOfBounds)
+	t.Equal(t.AssertErr(PhysicalToRaw(-129.0, true, 8u8, 1.0, 0.0)).kind, CanErrorKind.OutOfBounds)
+}
+
+@Test
+fun TestAdversarialDbcErrorsWithLineNumbersAndLimits(t: ^testing.Test) {
+	// Missing ':' on line 2.
+	let e1 = t.AssertErr(ParseDbc("VERSION \"\"\nBO_ 100 BadMsg 8 ECU\n"))
+	t.Equal(e1.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e1.line, 2)
+
+	// Bad 11-bit ID on line 1.
+	let e2 = t.AssertErr(ParseDbc("BO_ 4096 OverId: 8 ECU\n"))
+	t.Equal(e2.kind, CanErrorKind.InvalidId)
+	t.Equal(e2.line, 1)
+
+	// Bad FD length on line 2.
+	let e3 = t.AssertErr(ParseDbc("\nBO_ 100 BadLen: 10 ECU\n"))
+	t.Equal(e3.kind, CanErrorKind.InvalidDlc)
+	t.Equal(e3.line, 2)
+
+	// SG_ before BO_ on line 3.
+	let e4 = t.AssertErr(ParseDbc("\n\n SG_ Orphan : 0|8@1+ (1,0) [0|255] \"\" ECU\n"))
+	t.Equal(e4.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e4.line, 3)
+
+	// Signal width > 64 on line 2.
+	let e5 = t.AssertErr(ParseDbc("BO_ 100 M: 16 ECU\n SG_ Wide : 0|65@1+ (1,0) [0|1] \"\" ECU\n"))
+	t.Equal(e5.kind, CanErrorKind.OutOfBounds)
+	t.Equal(e5.line, 2)
+
+	// Signal extending beyond BO_ length on line 2.
+	let e6 = t.AssertErr(ParseDbc("BO_ 100 M: 8 ECU\n SG_ Over : 60|8@1+ (1,0) [0|255] \"\" ECU\n"))
+	t.Equal(e6.kind, CanErrorKind.OutOfBounds)
+	t.Equal(e6.line, 2)
+
+	// Invalid byte order char on line 2.
+	let e7 = t.AssertErr(ParseDbc("BO_ 100 M: 8 ECU\n SG_ BadOrd : 0|8@2+ (1,0) [0|255] \"\" ECU\n"))
+	t.Equal(e7.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e7.line, 2)
+
+	// Unterminated unit quote on line 2.
+	let e8 = t.AssertErr(ParseDbc("BO_ 100 M: 8 ECU\n SG_ BadUnit : 0|8@1+ (1,0) [0|255] \"km ECU\n"))
+	t.Equal(e8.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e8.line, 2)
+
+	// Invalid value sign char on line 2.
+	let e9 = t.AssertErr(ParseDbc("BO_ 100 M: 8 ECU\n SG_ BadSign : 0|8@1* (1,0) [0|255] \"\" ECU\n"))
+	t.Equal(e9.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e9.line, 2)
+
+	// Zero scaling factor on line 2.
+	let e10 = t.AssertErr(ParseDbc("BO_ 100 M: 8 ECU\n SG_ ZeroFac : 0|8@1+ (0,0) [0|255] \"\" ECU\n"))
+	t.Equal(e10.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e10.line, 2)
+
+	// Unsupported multiplexer indicator on line 2.
+	let e11 = t.AssertErr(ParseDbc("BO_ 100 M: 8 ECU\n SG_ Mux M : 0|8@1+ (1,0) [0|255] \"\" ECU\n"))
+	t.Equal(e11.kind, CanErrorKind.DbcSyntax)
+	t.Equal(e11.line, 2)
+
+	// LimitExceeded boundary checks (limit passes, limit + 1 fails).
+	let tinyDbc = "BO_ 1 M1: 8 E\n SG_ S1 : 0|8@1+ (1,0) [0|255] \"\" E\n"
+	let exactBytes = CanLimits{ maxDbcBytes: tinyDbc.Len(); maxMessages: 1; maxSignals: 1 }
+	t.Equal(t.AssertOk(ParseDbcWithLimits(tinyDbc, exactBytes)).MessageCount(), 1)
+	let overBytes = CanLimits{ maxDbcBytes: tinyDbc.Len() - 1; maxMessages: 1; maxSignals: 1 }
+	t.Equal(t.AssertErr(ParseDbcWithLimits(tinyDbc, overBytes)).kind, CanErrorKind.LimitExceeded)
+	let twoMsgs = tinyDbc + "BO_ 2 M2: 8 E\n"
+	t.Equal(t.AssertErr(ParseDbcWithLimits(twoMsgs, exactBytes)).kind, CanErrorKind.LimitExceeded)
+	let twoSigs = tinyDbc + " SG_ S2 : 8|8@1+ (1,0) [0|255] \"\" E\n"
+	t.Equal(t.AssertErr(ParseDbcWithLimits(twoSigs, exactBytes)).kind, CanErrorKind.LimitExceeded)
+}
+
+@Test
+fun TestStress500RandomRoundTrips(t: ^testing.Test) {
+	var rng: U64 = 0xDEADBEEF1337C0DEu64
+	let factors: Slice[F64] = [0.001, 0.01, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0]
+	var caseIdx: I64 = 0
+	for caseIdx < 500 {
+		let isFd = NextRng(var rng) & 1u64 == 1u64
+		let frameLen: U8 = if isFd { 64u8 } else { 8u8 }
+		let isMot = NextRng(var rng) & 1u64 == 1u64
+		let order = if isMot { ByteOrder.BigEndian } else { ByteOrder.LittleEndian }
+		let isSigned = NextRng(var rng) & 1u64 == 1u64
+		// Keep widths within IEEE-754 F64 exact integer range (1..48) for precision test.
+		let length = (NextRng(var rng) % 48u64 + 1u64) as U8
+		let maxStart = frameLen as U64 * 8u64
+		let startBit = (NextRng(var rng) % maxStart) as U16
+		if !SignalFitsFrame(startBit, length, order, frameLen) { continue }
+		let factor = factors[(NextRng(var rng) % factors.Len() as U64) as I64]
+		let offset = (NextRng(var rng) % 200u64) as F64 - 100.0
+		let rawTarget = NextRng(var rng) & BitMask(length)
+		let phys = RawToPhysical(rawTarget, isSigned, length, factor, offset)
+		// Perturb within < factor / 2 to verify rounding recovers original value cleanly.
+		let jitter = ((NextRng(var rng) % 100u64) as F64 / 100.0 - 0.5) * factor * 0.8
+		let inputPhys = phys + jitter
+
+		var buf: Array[U8, 64] = Array.Zero()
+		let encRaw = t.AssertOk(PhysicalToRaw(inputPhys, isSigned, length, factor, offset))
+		t.AssertOk(InsertSignalRaw(var buf, frameLen, startBit, length, order, encRaw))
+		let decRaw = t.AssertOk(ExtractSignalRaw(buf.AsSlice()[0..frameLen as I64], startBit, length, order))
+		t.Equal(decRaw, rawTarget)
+		let decPhys = RawToPhysical(decRaw, isSigned, length, factor, offset)
+		t.Assert(math.Abs(decPhys - inputPhys) < factor / 2.0 + 1e-9)
+		caseIdx += 1
+	}
+}

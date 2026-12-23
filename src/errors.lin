@@ -1,0 +1,69 @@
+//! Structured error types and pre-allocation limits for `can`.
+
+/// Error categories returned by CAN frame, signal, and DBC operations.
+pub enum CanErrorKind {
+	InvalidId
+	InvalidDlc
+	OutOfBounds
+	DbcSyntax
+	LimitExceeded
+}
+
+/// Structured error containing category, optional 1-based DBC line number, and detail message.
+pub struct CanError {
+	pub kind: CanErrorKind
+	pub line: I64 = 0
+	pub message: String = ""
+}
+
+def CanErrorKind {
+	/// Returns a stable string name for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidId => "InvalidId"
+			.InvalidDlc => "InvalidDlc"
+			.OutOfBounds => "OutOfBounds"
+			.DbcSyntax => "DbcSyntax"
+			.LimitExceeded => "LimitExceeded"
+		}
+	}
+}
+
+def CanError {
+	/// Formats this error as a concise human-readable message.
+	pub fun ToString(self) -> String {
+		if self.line > 0 {
+			self.kind.ToString() + " at line " + self.line.ToString() + ": " + self.message
+		} else {
+			self.kind.ToString() + ": " + self.message
+		}
+	}
+}
+
+/// Pre-allocation resource limits enforced when parsing DBC files.
+pub struct CanLimits {
+	pub maxDbcBytes: I64 = 4194304
+	pub maxMessages: I64 = 4096
+	pub maxSignals: I64 = 32768
+}
+
+def CanLimits {
+	/// Returns the default DBC parsing resource limits.
+	pub fun Default() -> CanLimits {
+		CanLimits{}
+	}
+}
+
+/// Constructs a `CanError` with line 0 (used by `@NoGC` frame and signal cores).
+@Inline
+@NoGC
+pub fun MakeError(kind: CanErrorKind, message: String) -> CanError {
+	CanError{ kind: kind; line: 0; message: message }
+}
+
+/// Constructs a `CanError` with a 1-based source line number.
+@Inline
+@NoGC
+pub fun MakeLineError(kind: CanErrorKind, line: I64, message: String) -> CanError {
+	CanError{ kind: kind; line: line; message: message }
+}
