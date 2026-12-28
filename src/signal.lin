@@ -21,16 +21,20 @@ pub fun BitMask(length: U8) -> U64 {
 	if length >= 64u8 {
 		0xFFFFFFFFFFFFFFFFu64
 	} else {
-		(1u64 << length as U64) - 1u64
+		(1u64 << (length as U64)) - 1u64
 	}
 }
 
 /// Checks whether a signal fits completely inside a frame of `frameLen` bytes (0..64).
 pub fun SignalFitsFrame(startBit: U16, length: U8, order: ByteOrder, frameLen: U8) -> Bool {
-	if length == 0u8 || length > 64u8 || frameLen > 64u8 { return false }
+	if length == 0u8 || length > 64u8 || frameLen > 64u8 {
+		return false
+	}
 	let totalBits = frameLen as I64 * 8
 	let start = startBit as I64
-	if start >= totalBits { return false }
+	if start >= totalBits {
+		return false
+	}
 	match order {
 		.LittleEndian => start + length as I64 <= totalBits
 		.BigEndian => {
@@ -38,9 +42,13 @@ pub fun SignalFitsFrame(startBit: U16, length: U8, order: ByteOrder, frameLen: U
 			var bitInByte = start % 8
 			var rem = length as I64
 			for rem > 0 {
-				if byteIdx >= frameLen as I64 { return false }
+				if byteIdx >= frameLen as I64 {
+					return false
+				}
 				let avail = bitInByte + 1
-				if rem <= avail { return true }
+				if rem <= avail {
+					return true
+				}
 				rem -= avail
 				byteIdx += 1
 				bitInByte = 7
@@ -78,9 +86,9 @@ pub fun ExtractSignalRaw(data: Slice[U8], startBit: U16, length: U8, order: Byte
 			for rem > 0 {
 				let avail = 8 - bitOff
 				let take = if rem < avail { rem } else { avail }
-				let mask = ((1u64 << take as U64) - 1u64) as U8
-				let chunk = (data[byteIdx] >> bitOff as U8 & mask) as U64
-				acc = acc | chunk << shift as U64
+				let mask = ((1u64 << (take as U64)) - 1u64) as U8
+				let chunk = ((data[byteIdx] >> (bitOff as U8)) & mask) as U64
+				acc = acc | (chunk << (shift as U64))
 				rem -= take
 				shift += take
 				byteIdx += 1
@@ -100,9 +108,9 @@ pub fun ExtractSignalRaw(data: Slice[U8], startBit: U16, length: U8, order: Byte
 				let avail = bitInByte + 1
 				let take = if rem < avail { rem } else { avail }
 				let rshift = (avail - take) as U8
-				let mask = ((1u64 << take as U64) - 1u64) as U8
-				let chunk = (data[byteIdx] >> rshift & mask) as U64
-				acc = acc << take as U64 | chunk
+				let mask = ((1u64 << (take as U64)) - 1u64) as U8
+				let chunk = ((data[byteIdx] >> rshift) & mask) as U64
+				acc = (acc << (take as U64)) | chunk
 				rem -= take
 				byteIdx += 1
 				bitInByte = 7
@@ -113,7 +121,14 @@ pub fun ExtractSignalRaw(data: Slice[U8], startBit: U16, length: U8, order: Byte
 }
 
 /// Inserts the lowest `length` bits (1..64) of `value` into `data[0..frameLen]`, preserving all other bits.
-pub fun InsertSignalRaw(var data: Array[U8, 64], frameLen: U8, startBit: U16, length: U8, order: ByteOrder, value: U64) -> Unit ! CanError {
+pub fun InsertSignalRaw(
+	var data: Array[U8, 64],
+	frameLen: U8,
+	startBit: U16,
+	length: U8,
+	order: ByteOrder,
+	value: U64,
+) -> Unit ! CanError {
 	if length == 0u8 || length > 64u8 {
 		return .Err(MakeError(.OutOfBounds, "signal bit length must be in 1..64"))
 	}
@@ -139,11 +154,11 @@ pub fun InsertSignalRaw(var data: Array[U8, 64], frameLen: U8, startBit: U16, le
 			for rem > 0 {
 				let avail = 8 - bitOff
 				let take = if rem < avail { rem } else { avail }
-				let fieldMask = ((1u64 << take as U64) - 1u64) as U8
-				let shiftedMask = (fieldMask << bitOff as U8) as U8
-				let chunk = (masked >> shift as U64) as U8 & fieldMask
+				let fieldMask = ((1u64 << (take as U64)) - 1u64) as U8
+				let shiftedMask = (fieldMask << (bitOff as U8)) as U8
+				let chunk = ((masked >> (shift as U64)) as U8) & fieldMask
 				let cur = data[byteIdx]
-				data[byteIdx] = cur & ~shiftedMask | chunk << bitOff as U8
+				data[byteIdx] = (cur & ~shiftedMask) | (chunk << (bitOff as U8))
 				rem -= take
 				shift += take
 				byteIdx += 1
@@ -162,12 +177,12 @@ pub fun InsertSignalRaw(var data: Array[U8, 64], frameLen: U8, startBit: U16, le
 				let avail = bitInByte + 1
 				let take = if rem < avail { rem } else { avail }
 				let rshift = (avail - take) as U8
-				let fieldMask = ((1u64 << take as U64) - 1u64) as U8
+				let fieldMask = ((1u64 << (take as U64)) - 1u64) as U8
 				let shiftedMask = (fieldMask << rshift) as U8
 				let srcShift = (rem - take) as U64
-				let chunk = (masked >> srcShift) as U8 & fieldMask
+				let chunk = ((masked >> srcShift) as U8) & fieldMask
 				let cur = data[byteIdx]
-				data[byteIdx] = cur & ~shiftedMask | chunk << rshift
+				data[byteIdx] = (cur & ~shiftedMask) | (chunk << rshift)
 				rem -= take
 				byteIdx += 1
 				bitInByte = 7
@@ -180,12 +195,16 @@ pub fun InsertSignalRaw(var data: Array[U8, 64], frameLen: U8, startBit: U16, le
 /// Sign-extends the lowest `length` bits (1..64) of `raw` to a two's-complement `I64`.
 @Inline
 pub fun SignExtend(raw: U64, length: U8) -> I64 {
-	if length >= 64u8 { return raw as I64 }
-	if length == 0u8 { return 0 }
+	if length >= 64u8 {
+		return raw as I64
+	}
+	if length == 0u8 {
+		return 0
+	}
 	let masked = raw & BitMask(length)
-	let signBit = 1u64 << (length - 1u8) as U64
-	if masked & signBit != 0u64 {
-		let ext = masked | 0xFFFFFFFFFFFFFFFFu64 << length as U64
+	let signBit = 1u64 << ((length - 1u8) as U64)
+	if (masked & signBit) != 0u64 {
+		let ext = masked | (0xFFFFFFFFFFFFFFFFu64 << (length as U64))
 		ext as I64
 	} else {
 		masked as I64
@@ -223,13 +242,13 @@ pub fun PhysicalToRaw(physical: F64, isSigned: Bool, length: U8, factor: F64, of
 			let iv = scaled as I64
 			return .Ok(iv as U64)
 		}
-		let minRaw = -((1u64 << (length - 1u8) as U64) as F64)
-		let maxRaw = ((1u64 << (length - 1u8) as U64) - 1u64) as F64
+		let minRaw = -((1u64 << ((length - 1u8) as U64)) as F64)
+		let maxRaw = ((1u64 << ((length - 1u8) as U64)) - 1u64) as F64
 		if scaled < minRaw || scaled > maxRaw {
 			return .Err(MakeError(.OutOfBounds, "signed signal value out of range"))
 		}
 		let iv = scaled as I64
-		.Ok(iv as U64 & BitMask(length))
+		.Ok((iv as U64) & BitMask(length))
 	} else {
 		if length == 64u8 {
 			if scaled < 0.0 || scaled >= TWO_POW_64 {
@@ -237,10 +256,10 @@ pub fun PhysicalToRaw(physical: F64, isSigned: Bool, length: U8, factor: F64, of
 			}
 			return .Ok(scaled as U64)
 		}
-		let maxRaw = ((1u64 << length as U64) - 1u64) as F64
+		let maxRaw = ((1u64 << (length as U64)) - 1u64) as F64
 		if scaled < 0.0 || scaled > maxRaw {
 			return .Err(MakeError(.OutOfBounds, "unsigned signal value out of range"))
 		}
-		.Ok(scaled as U64 & BitMask(length))
+		.Ok((scaled as U64) & BitMask(length))
 	}
 }

@@ -19,7 +19,9 @@ const WIRE_FLAG_EFF: U32 = 0x80000000u32
 const WIRE_FLAG_FD: U8 = 0x01u8
 
 /// `.rodata` DLC (0..15) to CAN/CAN-FD payload length lookup table.
-const DLC_TO_LEN: Slice[U8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 12u8, 16u8, 20u8, 24u8, 32u8, 48u8, 64u8]
+const DLC_TO_LEN: Slice[U8] = [
+	0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 12u8, 16u8, 20u8, 24u8, 32u8, 48u8, 64u8,
+]
 
 /// Fixed-size CAN 2.0A / 2.0B / CAN-FD frame.
 pub struct CanFrame {
@@ -33,20 +35,38 @@ pub struct CanFrame {
 /// Converts a CAN/CAN-FD DLC code (`0..15`) to payload byte length (`0..64`).
 /// Values above `15` are clamped to `64` per ISO 11898-1 saturation semantics.
 pub fun DlcToLen(dlc: U8) -> U8 {
-	if dlc >= 16u8 { return 64u8 }
+	if dlc >= 16u8 {
+		return 64u8
+	}
 	DLC_TO_LEN[dlc as I64]
 }
 
 /// Converts a payload byte length (`0..8`, `12`, `16`, `20`, `24`, `32`, `48`, `64`) to its exact DLC code (`0..15`).
 pub fun LenToDlc(len: U8) -> U8 ! CanError {
-	if len <= 8u8 { return .Ok(len) }
-	if len == 12u8 { return .Ok(9u8) }
-	if len == 16u8 { return .Ok(10u8) }
-	if len == 20u8 { return .Ok(11u8) }
-	if len == 24u8 { return .Ok(12u8) }
-	if len == 32u8 { return .Ok(13u8) }
-	if len == 48u8 { return .Ok(14u8) }
-	if len == 64u8 { return .Ok(15u8) }
+	if len <= 8u8 {
+		return .Ok(len)
+	}
+	if len == 12u8 {
+		return .Ok(9u8)
+	}
+	if len == 16u8 {
+		return .Ok(10u8)
+	}
+	if len == 20u8 {
+		return .Ok(11u8)
+	}
+	if len == 24u8 {
+		return .Ok(12u8)
+	}
+	if len == 32u8 {
+		return .Ok(13u8)
+	}
+	if len == 48u8 {
+		return .Ok(14u8)
+	}
+	if len == 64u8 {
+		return .Ok(15u8)
+	}
 	.Err(MakeError(.InvalidDlc, "payload length is not a valid CAN/CAN-FD DLC length"))
 }
 
@@ -62,7 +82,9 @@ pub fun IsValidFrameId(id: U32, extended: Bool) -> Bool {
 /// Returns `true` if `len` is valid for a classic CAN (`<= 8`) or CAN-FD (`<= 64`, valid DLC length) frame.
 pub fun IsValidFrameLen(len: U8, fd: Bool) -> Bool {
 	if fd {
-		if len <= 8u8 { return true }
+		if len <= 8u8 {
+			return true
+		}
 		return len == 12u8 || len == 16u8 || len == 20u8 || len == 24u8 || len == 32u8 || len == 48u8 || len == 64u8
 	}
 	len <= CAN_CLASSIC_MAX_LEN
@@ -79,9 +101,9 @@ pub fun EncodeCanFrame(frame: CanFrame, var dst: Array[U8, 72]) -> I64 ! CanErro
 	if frame.extended {
 		rawId = rawId | WIRE_FLAG_EFF
 	}
-	dst[0] = (rawId >> 24u32 & 0xFFu32) as U8
-	dst[1] = (rawId >> 16u32 & 0xFFu32) as U8
-	dst[2] = (rawId >> 8u32 & 0xFFu32) as U8
+	dst[0] = ((rawId >> 24u32) & 0xFFu32) as U8
+	dst[1] = ((rawId >> 16u32) & 0xFFu32) as U8
+	dst[2] = ((rawId >> 8u32) & 0xFFu32) as U8
 	dst[3] = (rawId & 0xFFu32) as U8
 	dst[4] = frame.len
 	dst[5] = if frame.fd { WIRE_FLAG_FD } else { 0u8 }
@@ -101,15 +123,16 @@ pub fun DecodeCanFrame(bytes: Slice[U8]) -> CanFrame ! CanError {
 	if bytes.Len() < CAN_FRAME_HEADER_LEN {
 		return .Err(MakeError(.OutOfBounds, "wire frame shorter than 8-byte header"))
 	}
-	let rawId = bytes[0] as U32 << 24u32 | bytes[1] as U32 << 16u32 | bytes[2] as U32 << 8u32 | bytes[3] as U32
-	let extended = rawId & WIRE_FLAG_EFF != 0u32
+	let rawId = ((bytes[0] as U32) << 24u32) | ((bytes[1] as U32) << 16u32) | ((bytes[2] as U32) << 8u32) |
+		(bytes[3] as U32)
+	let extended = (rawId & WIRE_FLAG_EFF) != 0u32
 	let id = rawId & 0x7FFFFFFFu32
 	let frameLen = bytes[4]
 	let flags = bytes[5]
-	if flags & ~WIRE_FLAG_FD != 0u8 {
+	if (flags & ~WIRE_FLAG_FD) != 0u8 {
 		return .Err(MakeError(.InvalidDlc, "unknown wire frame flags"))
 	}
-	let fd = flags & WIRE_FLAG_FD != 0u8
+	let fd = (flags & WIRE_FLAG_FD) != 0u8
 	if !IsValidFrameId(id, extended) {
 		return .Err(MakeError(.InvalidId, "CAN frame ID out of range"))
 	}

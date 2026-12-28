@@ -51,7 +51,7 @@ pub struct DbcFile {
 @Inline
 fun MessageKey(id: U32, extended: Bool) -> U64 {
 	if extended {
-		id as U64 | DBC_EXT_ID_FLAG
+		(id as U64) | DBC_EXT_ID_FLAG
 	} else {
 		id as U64
 	}
@@ -81,7 +81,9 @@ fun TrimEndSpaces(bs: Slice[U8], start: I64, end: I64) -> I64 {
 fun FindByte(bs: Slice[U8], start: I64, end: I64, target: U8) -> I64 {
 	var i = start
 	for i < end {
-		if bs[i] == target { return i }
+		if bs[i] == target {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -97,26 +99,36 @@ fun ReadTokenEnd(bs: Slice[U8], start: I64, end: I64) -> I64 {
 
 fun SliceEqAscii(bs: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
 	let n = end - start
-	if n != lit.Len() { return false }
+	if n != lit.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < n {
-		if bs[start + i] != lit[i] { return false }
+		if bs[start + i] != lit[i] {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
 fun ParseU64Slice(bs: Slice[U8], start: I64, end: I64) -> ?U64 {
-	if start >= end { return .None }
+	if start >= end {
+		return .None
+	}
 	var acc: U64 = 0u64
 	let maxDiv10 = 0xFFFFFFFFFFFFFFFFu64 / 10u64
 	let maxRem = 0xFFFFFFFFFFFFFFFFu64 % 10u64
 	var i = start
 	for i < end {
 		let b = bs[i]
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as U64
-		if acc > maxDiv10 || acc == maxDiv10 && d > maxRem { return .None }
+		if acc > maxDiv10 || (acc == maxDiv10 && d > maxRem) {
+			return .None
+		}
 		acc = acc * 10u64 + d
 		i += 1
 	}
@@ -126,7 +138,9 @@ fun ParseU64Slice(bs: Slice[U8], start: I64, end: I64) -> ?U64 {
 fun ParseF64Slice(bs: Slice[U8], start: I64, end: I64) -> ?F64 {
 	let s = SkipSpaces(bs, start, end)
 	let e = TrimEndSpaces(bs, s, end)
-	if s >= e { return .None }
+	if s >= e {
+		return .None
+	}
 	math.ParseF64(bs[s..e])
 }
 
@@ -144,7 +158,7 @@ fun ParseBoLine(bs: Slice[U8], start: I64, end: I64, lineNo: I64, signalStart: I
 	var extended = false
 	var idU32: U32 = 0u32
 	if rawId >= DBC_EXT_ID_FLAG {
-		if rawId > DBC_EXT_ID_FLAG | CAN_EXT_ID_MAX as U64 {
+		if rawId > (DBC_EXT_ID_FLAG | (CAN_EXT_ID_MAX as U64)) {
 			return .Err(MakeLineError(.InvalidId, lineNo, "extended CAN ID exceeds 29-bit limit"))
 		}
 		extended = true
@@ -185,7 +199,11 @@ fun ParseBoLine(bs: Slice[U8], start: I64, end: I64, lineNo: I64, signalStart: I
 	// Transmitter (optional default empty string).
 	pos = SkipSpaces(bs, lenEnd, end)
 	let txEnd = ReadTokenEnd(bs, pos, end)
-	let tx = if txEnd > pos { String.FromBytes(bs[pos..txEnd]) } else { "" }
+	let tx = if txEnd > pos {
+		String.FromBytes(bs[pos..txEnd])
+	} else {
+		""
+	}
 
 	.Ok(DbcMessage{
 		id: idU32
@@ -334,7 +352,11 @@ fun ParseSgLine(bs: Slice[U8], start: I64, end: I64, lineNo: I64, msgLen: U8) ->
 	// Receivers: remainder of line trimmed.
 	pos = SkipSpaces(bs, unitEnd + 1, end)
 	let recvEnd = TrimEndSpaces(bs, pos, end)
-	let receiver = if recvEnd > pos { String.FromBytes(bs[pos..recvEnd]) } else { "" }
+	let receiver = if recvEnd > pos {
+		String.FromBytes(bs[pos..recvEnd])
+	} else {
+		""
+	}
 
 	.Ok(DbcSignal{
 		name: sigName
@@ -364,10 +386,10 @@ pub fun ParseDbcWithLimits(src: String, limits: CanLimits) -> DbcFile ! CanError
 	if totalLen > limits.maxDbcBytes {
 		return .Err(MakeError(.LimitExceeded, "DBC input exceeds maxDbcBytes limit"))
 	}
-	var messages: List[DbcMessage] = List.New()
-	var signals: List[DbcSignal] = List.New()
-	var msgIndex: Map[U64, I64] = Map.New()
-	var nameIndex: Map[String, I64] = Map.New()
+	let messages: List[DbcMessage] = List.New()
+	let signals: List[DbcSignal] = List.New()
+	let msgIndex: Map[U64, I64] = Map.New()
+	let nameIndex: Map[String, I64] = Map.New()
 	var currentMsgIdx: I64 = -1
 
 	var lineStart: I64 = 0
@@ -416,7 +438,11 @@ pub fun ParseDbcWithLimits(src: String, limits: CanLimits) -> DbcFile ! CanError
 				messages[currentMsgIdx] = m
 			}
 		}
-		lineStart = if lineEnd < totalLen { lineEnd + 1 } else { totalLen }
+		lineStart = if lineEnd < totalLen {
+			lineEnd + 1
+		} else {
+			totalLen
+		}
 		lineNo += 1
 	}
 
@@ -521,7 +547,14 @@ def DbcFile {
 	}
 
 	/// Encodes a single named signal's physical value into `frame`, preserving all other signal bits.
-	pub fun EncodeSignal(self, msgId: U32, extended: Bool, signalName: String, physicalValue: F64, var frame: CanFrame) -> Unit ! CanError {
+	pub fun EncodeSignal(
+		self,
+		msgId: U32,
+		extended: Bool,
+		signalName: String,
+		physicalValue: F64,
+		var frame: CanFrame,
+	) -> Unit ! CanError {
 		let msg = match self.FindMessage(msgId, extended) {
 			.Some(m) => m
 			.None => return .Err(MakeError(.InvalidId, "message ID not found in DBC"))
