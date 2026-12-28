@@ -386,8 +386,18 @@ pub fun ParseDbcWithLimits(src: String, limits: CanLimits) -> DbcFile ! CanError
 	if totalLen > limits.maxDbcBytes {
 		return .Err(MakeError(.LimitExceeded, "DBC input exceeds maxDbcBytes limit"))
 	}
-	let messages: List[DbcMessage] = List.New()
-	let signals: List[DbcSignal] = List.New()
+	let msgCap = if totalLen / 128 < limits.maxMessages {
+		totalLen / 128
+	} else {
+		limits.maxMessages
+	}
+	let sigCap = if totalLen / 48 < limits.maxSignals {
+		totalLen / 48
+	} else {
+		limits.maxSignals
+	}
+	let messages = List[DbcMessage].WithCapacity(if msgCap > 0 { msgCap } else { 0 })
+	let signals = List[DbcSignal].WithCapacity(if sigCap > 0 { sigCap } else { 0 })
 	let msgIndex: Map[U64, I64] = Map.New()
 	let nameIndex: Map[String, I64] = Map.New()
 	var currentMsgIdx: I64 = -1
@@ -406,7 +416,8 @@ pub fun ParseDbcWithLimits(src: String, limits: CanLimits) -> DbcFile ! CanError
 		let s = SkipSpaces(bs, lineStart, trimEnd)
 		let e = TrimEndSpaces(bs, s, trimEnd)
 		if s < e {
-			if e - s >= 3 && SliceEqAscii(bs, s, s + 3, b"BO_") && (e - s == 3 || IsSpace(bs[s + 3])) {
+			if e - s >= 3 && bs[s] == b'B' && bs[s + 1] == b'O' && bs[s + 2] == b'_' &&
+					(e - s == 3 || IsSpace(bs[s + 3])) {
 				if messages.Len() >= limits.maxMessages {
 					return .Err(MakeLineError(.LimitExceeded, lineNo, "DBC exceeds maxMessages limit"))
 				}
@@ -420,7 +431,8 @@ pub fun ParseDbcWithLimits(src: String, limits: CanLimits) -> DbcFile ! CanError
 				nameIndex.Set(msg.name, idx)
 				messages.Push(msg)
 				currentMsgIdx = idx
-			} else if e - s >= 3 && SliceEqAscii(bs, s, s + 3, b"SG_") && (e - s == 3 || IsSpace(bs[s + 3])) {
+			} else if e - s >= 3 && bs[s] == b'S' && bs[s + 1] == b'G' && bs[s + 2] == b'_' &&
+					(e - s == 3 || IsSpace(bs[s + 3])) {
 				if currentMsgIdx < 0 {
 					return .Err(MakeLineError(.DbcSyntax, lineNo, "SG_ line appeared before any BO_ message"))
 				}
