@@ -104,6 +104,7 @@ fun SampleDbc() -> String {
 }
 
 // Placed first per C19 (#ISSUE-061/062/063/069).
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentRaceStress(t: ^testing.Test) {
 	let dbc = t.AssertOk(ParseDbc(SampleDbc()))
@@ -320,6 +321,62 @@ fun TestGoldenIntelAndMotorolaVectors(t: ^testing.Test) {
 	t.Equal(t.AssertOk(ExtractSignalRaw(fd64.AsSlice()[0..64], 448u16, 64u8, .LittleEndian)), magic64)
 	t.AssertOk(InsertSignalRaw(var fd64, 64u8, 455u16, 64u8, .BigEndian, magic64))
 	t.Equal(t.AssertOk(ExtractSignalRaw(fd64.AsSlice()[0..64], 455u16, 64u8, .BigEndian)), magic64)
+
+	// 9-byte unaligned 64-bit & 61-bit signals (both Intel and Motorola) verified against naive bit reference.
+	var unalignedLe: Array[U8, 64] = Array.Zero()
+	var naiveLe: Array[U8, 64] = Array.Zero()
+	unalignedLe[0] = 0xA5u8
+	unalignedLe[8] = 0x5Au8
+	naiveLe[0] = 0xA5u8
+	naiveLe[8] = 0x5Au8
+	t.AssertOk(InsertSignalRaw(var unalignedLe, 12u8, 3u16, 64u8, .LittleEndian, magic64))
+	NaiveInsertRaw(var naiveLe, 3u16, 64u8, .LittleEndian, magic64)
+	var bIdx: I64 = 0
+	for bIdx < 12 {
+		t.Equal(unalignedLe[bIdx], naiveLe[bIdx])
+		bIdx += 1
+	}
+	t.Equal(t.AssertOk(ExtractSignalRaw(unalignedLe.AsSlice()[0..12], 3u16, 64u8, .LittleEndian)), magic64)
+	t.Equal(NaiveExtractRaw(naiveLe.AsSlice()[0..12], 3u16, 64u8, .LittleEndian), magic64)
+
+	var unalignedBe: Array[U8, 64] = Array.Zero()
+	var naiveBe: Array[U8, 64] = Array.Zero()
+	unalignedBe[0] = 0xF0u8
+	unalignedBe[8] = 0x0Fu8
+	naiveBe[0] = 0xF0u8
+	naiveBe[8] = 0x0Fu8
+	t.AssertOk(InsertSignalRaw(var unalignedBe, 12u8, 4u16, 64u8, .BigEndian, magic64))
+	NaiveInsertRaw(var naiveBe, 4u16, 64u8, .BigEndian, magic64)
+	bIdx = 0
+	for bIdx < 12 {
+		t.Equal(unalignedBe[bIdx], naiveBe[bIdx])
+		bIdx += 1
+	}
+	t.Equal(t.AssertOk(ExtractSignalRaw(unalignedBe.AsSlice()[0..12], 4u16, 64u8, .BigEndian)), magic64)
+	t.Equal(NaiveExtractRaw(naiveBe.AsSlice()[0..12], 4u16, 64u8, .BigEndian), magic64)
+
+	// 9-byte unaligned 62-bit Motorola (extra < beStart).
+	let val62 = 0x3EDCBA9876543210u64 & BitMask(62u8)
+	var unalignedBe62: Array[U8, 64] = Array.Zero()
+	var naiveBe62: Array[U8, 64] = Array.Zero()
+	t.AssertOk(InsertSignalRaw(var unalignedBe62, 12u8, 4u16, 62u8, .BigEndian, val62))
+	NaiveInsertRaw(var naiveBe62, 4u16, 62u8, .BigEndian, val62)
+	t.Equal(t.AssertOk(ExtractSignalRaw(unalignedBe62.AsSlice()[0..12], 4u16, 62u8, .BigEndian)), val62)
+	t.Equal(NaiveExtractRaw(naiveBe62.AsSlice()[0..12], 4u16, 62u8, .BigEndian), val62)
+
+	// Short frames (1..7 bytes) for both Intel and Motorola.
+	var shortLen: U8 = 1u8
+	for shortLen < 8u8 {
+		var sb: Array[U8, 64] = Array.Zero()
+		let bits = shortLen as U8 * 8u8 - 2u8
+		let v = 0x00123456789ABCDEu64 & BitMask(bits)
+		t.AssertOk(InsertSignalRaw(var sb, shortLen, 1u16, bits, .LittleEndian, v))
+		t.Equal(t.AssertOk(ExtractSignalRaw(sb.AsSlice()[0..shortLen as I64], 1u16, bits, .LittleEndian)), v)
+		var sbBe: Array[U8, 64] = Array.Zero()
+		t.AssertOk(InsertSignalRaw(var sbBe, shortLen, 6u16, bits, .BigEndian, v))
+		t.Equal(t.AssertOk(ExtractSignalRaw(sbBe.AsSlice()[0..shortLen as I64], 6u16, bits, .BigEndian)), v)
+		shortLen += 1u8
+	}
 }
 
 @Test

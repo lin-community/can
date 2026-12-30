@@ -26,11 +26,12 @@ pub fun BitMask(length: U8) -> U64 {
 }
 
 /// Checks whether a signal fits completely inside a frame of `frameLen` bytes (0..64).
+@Inline
 pub fun SignalFitsFrame(startBit: U16, length: U8, order: ByteOrder, frameLen: U8) -> Bool {
 	if length == 0u8 || length > 64u8 || frameLen > 64u8 {
 		return false
 	}
-	let totalBits = frameLen as I64 * 8
+	let totalBits = (frameLen as I64) << 3
 	let start = startBit as I64
 	if start >= totalBits {
 		return false
@@ -38,28 +39,73 @@ pub fun SignalFitsFrame(startBit: U16, length: U8, order: ByteOrder, frameLen: U
 	match order {
 		.LittleEndian => start + length as I64 <= totalBits
 		.BigEndian => {
-			var byteIdx = start / 8
-			var bitInByte = start % 8
-			var rem = length as I64
-			for rem > 0 {
-				if byteIdx >= frameLen as I64 {
-					return false
-				}
-				let avail = bitInByte + 1
-				if rem <= avail {
-					return true
-				}
-				rem -= avail
-				byteIdx += 1
-				bitInByte = 7
-			}
-			true
+			let firstByte = start >> 3
+			let beStart = 7 - (start & 7)
+			let spanBytes = (beStart + length as I64 + 7) >> 3
+			firstByte + spanBytes <= frameLen as I64
 		}
 	}
 }
 
+@Inline
+fun LoadU64Le(data: Slice[U8], base: I64) -> U64 {
+	let s = data[base..base + 8]
+	(s[0] as U64) | ((s[1] as U64) << 8u64) | ((s[2] as U64) << 16u64) |
+		((s[3] as U64) << 24u64) | ((s[4] as U64) << 32u64) | ((s[5] as U64) << 40u64) |
+		((s[6] as U64) << 48u64) | ((s[7] as U64) << 56u64)
+}
+
+@Inline
+fun LoadU64Be(data: Slice[U8], base: I64) -> U64 {
+	let s = data[base..base + 8]
+	((s[0] as U64) << 56u64) | ((s[1] as U64) << 48u64) | ((s[2] as U64) << 40u64) |
+		((s[3] as U64) << 32u64) | ((s[4] as U64) << 24u64) | ((s[5] as U64) << 16u64) |
+		((s[6] as U64) << 8u64) | (s[7] as U64)
+}
+
+@Inline
+fun LoadArrayU64Le(data: Array[U8, 64], base: I64) -> U64 {
+	(data[base] as U64) | ((data[base + 1] as U64) << 8u64) |
+		((data[base + 2] as U64) << 16u64) | ((data[base + 3] as U64) << 24u64) |
+		((data[base + 4] as U64) << 32u64) | ((data[base + 5] as U64) << 40u64) |
+		((data[base + 6] as U64) << 48u64) | ((data[base + 7] as U64) << 56u64)
+}
+
+@Inline
+fun StoreArrayU64Le(var data: Array[U8, 64], base: I64, w: U64) {
+	data[base] = (w & 0xFFu64) as U8
+	data[base + 1] = ((w >> 8u64) & 0xFFu64) as U8
+	data[base + 2] = ((w >> 16u64) & 0xFFu64) as U8
+	data[base + 3] = ((w >> 24u64) & 0xFFu64) as U8
+	data[base + 4] = ((w >> 32u64) & 0xFFu64) as U8
+	data[base + 5] = ((w >> 40u64) & 0xFFu64) as U8
+	data[base + 6] = ((w >> 48u64) & 0xFFu64) as U8
+	data[base + 7] = ((w >> 56u64) & 0xFFu64) as U8
+}
+
+@Inline
+fun LoadArrayU64Be(data: Array[U8, 64], base: I64) -> U64 {
+	((data[base] as U64) << 56u64) | ((data[base + 1] as U64) << 48u64) |
+		((data[base + 2] as U64) << 40u64) | ((data[base + 3] as U64) << 32u64) |
+		((data[base + 4] as U64) << 24u64) | ((data[base + 5] as U64) << 16u64) |
+		((data[base + 6] as U64) << 8u64) | (data[base + 7] as U64)
+}
+
+@Inline
+fun StoreArrayU64Be(var data: Array[U8, 64], base: I64, w: U64) {
+	data[base] = ((w >> 56u64) & 0xFFu64) as U8
+	data[base + 1] = ((w >> 48u64) & 0xFFu64) as U8
+	data[base + 2] = ((w >> 40u64) & 0xFFu64) as U8
+	data[base + 3] = ((w >> 32u64) & 0xFFu64) as U8
+	data[base + 4] = ((w >> 24u64) & 0xFFu64) as U8
+	data[base + 5] = ((w >> 16u64) & 0xFFu64) as U8
+	data[base + 6] = ((w >> 8u64) & 0xFFu64) as U8
+	data[base + 7] = (w & 0xFFu64) as U8
+}
+
 /// Extracts an unsigned raw bitfield of width `length` (1..64) from `data`.
 /// Byte-chunked for throughput with zero heap allocations.
+@Inline
 pub fun ExtractSignalRaw(data: Slice[U8], startBit: U16, length: U8, order: ByteOrder) -> U64 ! CanError {
 	if length == 0u8 || length > 64u8 {
 		return .Err(MakeError(.OutOfBounds, "signal bit length must be in 1..64"))
@@ -69,53 +115,58 @@ pub fun ExtractSignalRaw(data: Slice[U8], startBit: U16, length: U8, order: Byte
 		return .Err(MakeError(.OutOfBounds, "frame data exceeds 64 bytes"))
 	}
 	let start = startBit as I64
-	if start >= nBytes * 8 {
+	let totalBits = nBytes << 3
+	if start >= totalBits {
 		return .Err(MakeError(.OutOfBounds, "signal startBit exceeds frame length"))
 	}
+	let lenI = length as I64
 	match order {
 		.LittleEndian => {
-			let lenI = length as I64
-			if start + lenI > nBytes * 8 {
+			if start + lenI > totalBits {
 				return .Err(MakeError(.OutOfBounds, "Intel signal extends beyond frame length"))
 			}
-			var byteIdx = start / 8
-			var bitOff = start % 8
-			var rem = lenI
-			var shift: I64 = 0
-			var acc: U64 = 0u64
-			for rem > 0 {
-				let avail = 8 - bitOff
-				let take = if rem < avail { rem } else { avail }
-				let mask = ((1u64 << (take as U64)) - 1u64) as U8
-				let chunk = ((data[byteIdx] >> (bitOff as U8)) & mask) as U64
-				acc = acc | (chunk << (shift as U64))
-				rem -= take
-				shift += take
-				byteIdx += 1
-				bitOff = 0
+			let firstByte = start >> 3
+			let bitOff = start & 7
+			let endBitInWin = bitOff + lenI
+			let spanBytes = (endBitInWin + 7) >> 3
+			let shift = bitOff as U64
+			let mask = BitMask(length)
+			if spanBytes <= 8 {
+				var acc: U64 = 0u64
+				var i: I64 = 0
+				for i < spanBytes {
+					acc = acc | ((data[firstByte + i] as U64) << ((i << 3) as U64))
+					i += 1
+				}
+				return .Ok((acc >> shift) & mask)
 			}
-			.Ok(acc)
+			let lo = LoadU64Le(data, firstByte) >> shift
+			let hi = (data[firstByte + 8] as U64) << ((64 - bitOff) as U64)
+			.Ok((lo | hi) & mask)
 		}
 		.BigEndian => {
-			var byteIdx = start / 8
-			var bitInByte = start % 8
-			var rem = length as I64
-			var acc: U64 = 0u64
-			for rem > 0 {
-				if byteIdx >= nBytes {
-					return .Err(MakeError(.OutOfBounds, "Motorola signal extends beyond frame length"))
-				}
-				let avail = bitInByte + 1
-				let take = if rem < avail { rem } else { avail }
-				let rshift = (avail - take) as U8
-				let mask = ((1u64 << (take as U64)) - 1u64) as U8
-				let chunk = ((data[byteIdx] >> rshift) & mask) as U64
-				acc = (acc << (take as U64)) | chunk
-				rem -= take
-				byteIdx += 1
-				bitInByte = 7
+			let firstByte = start >> 3
+			let beStart = 7 - (start & 7)
+			let endBit = beStart + lenI
+			let spanBytes = (endBit + 7) >> 3
+			if firstByte + spanBytes > nBytes {
+				return .Err(MakeError(.OutOfBounds, "Motorola signal extends beyond frame length"))
 			}
-			.Ok(acc)
+			if spanBytes <= 8 {
+				var acc: U64 = 0u64
+				var i: I64 = 0
+				for i < spanBytes {
+					acc = (acc << 8u64) | (data[firstByte + i] as U64)
+					i += 1
+				}
+				let rshift = ((spanBytes << 3) - endBit) as U64
+				return .Ok((acc >> rshift) & BitMask(length))
+			}
+			let extra = endBit - 64
+			let w = LoadU64Be(data, firstByte)
+			let hi = (w << (beStart as U64)) >> ((64 - lenI) as U64)
+			let lo = (data[firstByte + 8] as U64) >> ((8 - extra) as U64)
+			.Ok(hi | lo)
 		}
 	}
 }
@@ -136,43 +187,77 @@ pub fun InsertSignalRaw(
 		return .Err(MakeError(.OutOfBounds, "frame length exceeds 64 bytes"))
 	}
 	let nBytes = frameLen as I64
+	let totalBits = nBytes << 3
 	let start = startBit as I64
-	if start >= nBytes * 8 {
+	if start >= totalBits {
 		return .Err(MakeError(.OutOfBounds, "signal startBit exceeds frame length"))
 	}
-	let masked = value & BitMask(length)
+	let lenI = length as I64
+	let maskVal = BitMask(length)
+	let masked = value & maskVal
 	match order {
 		.LittleEndian => {
-			let lenI = length as I64
-			if start + lenI > nBytes * 8 {
+			if start + lenI > totalBits {
 				return .Err(MakeError(.OutOfBounds, "Intel signal extends beyond frame length"))
 			}
-			var byteIdx = start / 8
-			var bitOff = start % 8
+			let firstByte = start >> 3
+			let bitOff = start & 7
+			let endBitInWin = bitOff + lenI
+			if endBitInWin <= 64 && nBytes >= 8 {
+				let base = if firstByte + 8 <= nBytes {
+					firstByte
+				} else {
+					nBytes - 8
+				}
+				let shift = (start - (base << 3)) as U64
+				let fieldMask = maskVal << shift
+				let cur = LoadArrayU64Le(data, base)
+				StoreArrayU64Le(var data, base, (cur & ~fieldMask) | (masked << shift))
+				return .Ok({})
+			}
+			var byteIdx = firstByte
+			var curBitOff = bitOff
 			var rem = lenI
 			var shift: I64 = 0
 			for rem > 0 {
-				let avail = 8 - bitOff
+				let avail = 8 - curBitOff
 				let take = if rem < avail { rem } else { avail }
 				let fieldMask = ((1u64 << (take as U64)) - 1u64) as U8
-				let shiftedMask = (fieldMask << (bitOff as U8)) as U8
+				let shiftedMask = (fieldMask << (curBitOff as U8)) as U8
 				let chunk = ((masked >> (shift as U64)) as U8) & fieldMask
 				let cur = data[byteIdx]
-				data[byteIdx] = (cur & ~shiftedMask) | (chunk << (bitOff as U8))
+				data[byteIdx] = (cur & ~shiftedMask) | (chunk << (curBitOff as U8))
 				rem -= take
 				shift += take
 				byteIdx += 1
-				bitOff = 0
+				curBitOff = 0
 			}
 			.Ok({})
 		}
 		.BigEndian => {
-			if !SignalFitsFrame(startBit, length, .BigEndian, frameLen) {
+			let firstByte = start >> 3
+			let beStart = 7 - (start & 7)
+			let endBit = beStart + lenI
+			let spanBytes = (endBit + 7) >> 3
+			if firstByte + spanBytes > nBytes {
 				return .Err(MakeError(.OutOfBounds, "Motorola signal extends beyond frame length"))
 			}
-			var byteIdx = start / 8
-			var bitInByte = start % 8
-			var rem = length as I64
+			if endBit <= 64 && nBytes >= 8 {
+				let base = if firstByte + 8 <= nBytes {
+					firstByte
+				} else {
+					nBytes - 8
+				}
+				let adjBeStart = ((firstByte - base) << 3) + beStart
+				let rshift = (64 - (adjBeStart + lenI)) as U64
+				let fieldMask = maskVal << rshift
+				let cur = LoadArrayU64Be(data, base)
+				StoreArrayU64Be(var data, base, (cur & ~fieldMask) | (masked << rshift))
+				return .Ok({})
+			}
+			var byteIdx = firstByte
+			var bitInByte = start & 7
+			var rem = lenI
 			for rem > 0 {
 				let avail = bitInByte + 1
 				let take = if rem < avail { rem } else { avail }
@@ -201,14 +286,8 @@ pub fun SignExtend(raw: U64, length: U8) -> I64 {
 	if length == 0u8 {
 		return 0
 	}
-	let masked = raw & BitMask(length)
-	let signBit = 1u64 << ((length - 1u8) as U64)
-	if (masked & signBit) != 0u64 {
-		let ext = masked | (0xFFFFFFFFFFFFFFFFu64 << (length as U64))
-		ext as I64
-	} else {
-		masked as I64
-	}
+	let shift = (64u8 - length) as U64
+	((raw << shift) as I64) >> (shift as I64)
 }
 
 /// Converts raw extracted signal bits to a physical engineering value (`raw * factor + offset`).

@@ -52,14 +52,14 @@ match dbc.DecodeFrame(frame) {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2`, `aarch64-macos`, `warmup=50ms`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` (`lin 0.22.0-rc.1`, `aarch64-macos`, `warmup=50ms`):
 
 | Benchmark | Median | Mean | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchDecodeIntelSignal` | 388.4 ns | 484.3 ns | 19.6 MB/s | 0 B | 0 |
-| `BenchDecodeMotorolaSignal` | 501.2 ns | 666.5 ns | 15.2 MB/s | 0 B | 0 |
-| `BenchEncodeCanFd64` | 767.4 ns | 840.8 ns | 89.5 MB/s | 0 B | 0 |
-| `BenchParseDbc100Msgs` | 5.0 ms | 4.8 ms | 3.4 MB/s | 150.2 KB | 1148 |
+| `BenchDecodeIntelSignal` | 46.8 ns | 48.5 ns | 163.1 MB/s | 0 B | 0 |
+| `BenchDecodeMotorolaSignal` | 51.8 ns | 52.3 ns | 147.3 MB/s | 0 B | 0 |
+| `BenchEncodeCanFd64` | 31.8 ns | 31.9 ns | 2.11 GB/s | 0 B | 0 |
+| `BenchParseDbc100Msgs` | 180.0 us | 180.8 us | 94.4 MB/s | 54.3 KB | 12 |
 
 ## Known Limitations
 
