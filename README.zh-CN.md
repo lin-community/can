@@ -48,34 +48,36 @@ match dbc.DecodeFrame(frame) {
 - **错误与预算限制**（`src/errors.lin`）：`CanErrorKind`（`InvalidId`、`InvalidDlc`、`OutOfBounds`、`DbcSyntax`、`LimitExceeded`）、`CanError`、`CanLimits`（`maxDbcBytes = 4194304`、`maxMessages = 4096`、`maxSignals = 32768`）。
 - **帧与 DLC**（`src/frame.lin`，`@file:NoGC`）：`CanFrame`、`CanFrame.New`、`CanFrame.NewFd`、`CanFrame.Validate`、`CanFrame.Dlc`、`DlcToLen`、`LenToDlc`、`IsValidFrameId`、`IsValidFrameLen`、`EncodeCanFrame`、`DecodeCanFrame`。
 - **信号位操作与换算**（`src/signal.lin`，`@file:NoGC`）：`ByteOrder`（`LittleEndian`、`BigEndian`）、`BitMask`、`SignalFitsFrame`、`ExtractSignalRaw`、`InsertSignalRaw`、`SignExtend`、`RawToPhysical`、`PhysicalToRaw`。
-- **DBC 解析与编解码**（`src/dbc.lin`）：`DbcMessage`、`DbcSignal`、`DecodedSignal`、`DbcFile`、`ParseDbc`、`ParseDbcWithLimits`、`DbcFile.DecodeFrame`、`DbcFile.DecodeFrameInto`、`DbcFile.EncodeSignal`、`DbcFile.NewFrameForMessage`、`DbcFile.FindMessage`、`DbcFile.FindMessageByName`、`DbcFile.MessageSignals`。
+- **DBC 解析与编解码**（`src/dbc.lin`、`src/dbc_parse.lin`）：`DbcMessage`、`DbcSignal`、`DecodedSignal`、`DbcFile`、`ParseDbc`、`ParseDbcWithLimits`、`DbcFile.DecodeFrame`、`DbcFile.DecodeFrameInto`、`DbcFile.EncodeSignal`、`DbcFile.NewFrameForMessage`、`DbcFile.FindMessage`、`DbcFile.FindMessageByName`、`DbcFile.MessageSignals`。
 
 ## 性能基线
 
-基于 `lin bench --opt speed --samples 5 --time 200ms .` 实测（`lin 0.22.0-rc.1`，`aarch64-macos`，`warmup=50ms`）：
+基于 `lin bench --opt speed --time 100ms --samples 5 .` 实测（`lin 0.22.0`，`aarch64-macos`，`warmup=50ms`，`0.1.5`）：
 
-| 基准用例 | Median | Mean | 吞吐 | B/op | allocs/op |
+| 基准用例 | `0.1.5` 中位数 | 相对 `pre_opt`（`0.1.4`） | 吞吐 | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchDecodeIntelSignal` | 46.8 ns | 48.5 ns | 163.1 MB/s | 0 B | 0 |
-| `BenchDecodeMotorolaSignal` | 51.8 ns | 52.3 ns | 147.3 MB/s | 0 B | 0 |
-| `BenchEncodeCanFd64` | 31.8 ns | 31.9 ns | 2.11 GB/s | 0 B | 0 |
-| `BenchParseDbc100Msgs` | 180.0 us | 180.8 us | 94.4 MB/s | 54.3 KB | 12 |
+| `BenchDecodeIntelSignal` | **`49.4 ns`** | **`-3.1%`** | `154.4 MB/s` | **`0 B`** | **`0`** |
+| `BenchDecodeMotorolaSignal` | **`52.1 ns`** | **`-6.1%`** | `146.3 MB/s` | **`0 B`** | **`0`** |
+| `BenchEncodeCanFd64` | **`32.3 ns`** | **`-12.0%`** | `2.08 GB/s` | **`0 B`** | **`0`** |
+| `BenchParseDbc100Msgs` | **`184.1 us`** | **`-7.6%`** | `92.3 MB/s` | `54.3 KB` | `12` |
 
 ## 已知限制
 
 - 首版 DBC 解析器不含多路复用信号语义（`M`/`m0`）及 `VAL_` 枚举描述表；`SG_` 行中的多路复用标记会以 `DbcSyntax` 拒绝。
 - 不含 Linux SocketCAN 内核驱动绑定。
 - `EncodeSignal` 假设调用方传入的 `CanFrame` 已匹配目标报文的 ID 与扩展帧标志（推荐使用 `DbcFile.NewFrameForMessage` 构造）。
-- 在无 GC 目标（`lin check --bare`）下，`src/dbc.lin` 与 `CanError.ToString` 通过 `BuildTarget.HAS_GC` 门控，`src/frame.lin` 与 `src/signal.lin` 保持 `@file:NoGC` 完整可用。
+- 在无 GC 目标（`lin check --bare`）下，`src/dbc.lin`、`src/dbc_parse.lin` 与 `CanError.ToString` 通过 `BuildTarget.HAS_GC` 门控，`src/frame.lin` 与 `src/signal.lin` 保持 `@file:NoGC` 完整可用。
 
 ## 本地验证
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
+lin check --bare --deny-warnings .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 100ms .
 ```
 
 ## 许可证
